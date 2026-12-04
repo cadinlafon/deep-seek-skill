@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/cadinlafon/deep-seek-skill/schemas/audit-report.schema.json",
+  "title": "Deep Seek Audit Report",
+  "description": "Machine-readable Deep Seek audit report. Markdown and HTML exports are rendered from this structure by scripts/audit-summary.",
+  "type": "object",
+  "required": ["schema_version", "audit", "summary", "findings", "coverage", "limitations"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "tool": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "string" }
+      }
+    },
+    "audit": {
+      "type": "object",
+      "required": ["target", "mode", "depth"],
+      "properties": {
+        "title": { "type": "string" },
+        "target": { "type": "string", "minLength": 1 },
+        "mode": { "enum": ["Full Audit", "Security Audit", "Bug Hunt", "Deep Investigation", "Change Review"] },
+        "depth": { "enum": ["Quick", "Standard", "Deep"] },
+        "scope_notes": { "type": "string" },
+        "categories": { "type": "array", "items": { "$ref": "#/$defs/category" } },
+        "commit": { "type": "string" },
+        "date": { "type": "string" },
+        "auditor": { "type": "string", "description": "Agent and model that performed the audit." },
+        "previous_report": { "type": "string" }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "required": ["executive_summary"],
+      "properties": {
+        "executive_summary": { "type": "string", "minLength": 1 },
+        "root_causes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["title", "description", "finding_ids"],
+            "properties": {
+              "title": { "type": "string" },
+              "description": { "type": "string" },
+              "finding_ids": { "type": "array", "items": { "$ref": "#/$defs/finding_id" } }
+            }
+          }
+        }
+      }
+    },
+    "findings": { "type": "array", "items": { "$ref": "#/$defs/finding" } },
+    "unverified_concerns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["title", "category", "description", "what_would_confirm"],
+        "properties": {
+          "id": { "type": "string" },
+          "title": { "type": "string" },
+          "category": { "$ref": "#/$defs/category" },
+          "location": { "$ref": "#/$defs/location" },
+          "description": { "type": "string" },
+          "what_would_confirm": { "type": "string" }
+        }
+      }
+    },
+    "coverage": {
+      "type": "object",
+      "required": ["files_reviewed", "categories_completed", "categories_skipped", "tools_executed", "tests_executed"],
+      "properties": {
+        "files_reviewed": { "type": "array", "items": { "type": "string" } },
+        "files_excluded": {
+          "type": "array",
+          "items": { "type": "object", "required": ["path", "reason"], "properties": { "path": { "type": "string" }, "reason": { "type": "string" } } }
+        },
+        "categories_completed": { "type": "array", "items": { "$ref": "#/$defs/category" } },
+        "categories_skipped": {
+          "type": "array",
+          "items": { "type": "object", "required": ["category", "reason"], "properties": { "category": { "$ref": "#/$defs/category" }, "reason": { "type": "string" } } }
+        },
+        "tools_executed": {
+          "type": "array",
+          "items": { "type": "object", "required": ["name", "result"], "properties": { "name": { "type": "string" }, "command": { "type": "string" }, "result": { "type": "string" } } }
+        },
+        "tests_executed": {
+          "type": "array",
+          "items": { "type": "object", "required": ["command", "result"], "properties": { "command": { "type": "string" }, "result": { "type": "string" } } }
+        },
+        "checks_skipped": {
+          "type": "array",
+          "items": { "type": "object", "required": ["name", "reason"], "properties": { "name": { "type": "string" }, "reason": { "type": "string" } } }
+        }
+      }
+    },
+    "limitations": { "type": "array", "items": { "type": "string" } }
+  },
+  "$defs": {
+    "category": { "enum": ["SEC", "BUG", "ARC", "DATA", "API", "PERF", "DEP", "CFG", "A11Y", "CON", "TEST", "OPS"] },
+    "finding_id": { "type": "string", "pattern": "^DS-(SEC|BUG|ARC|DATA|API|PERF|DEP|CFG|A11Y|CON|TEST|OPS)-[0-9]{3,}$" },
+    "location": {
+      "type": "object",
+      "required": ["file"],
+      "properties": {
+        "file": { "type": "string", "minLength": 1 },
+        "start_line": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "required": ["id", "title", "severity", "confidence", "category", "status", "location", "evidence",
+                   "explanation", "trigger", "impact", "remediation", "verification"],
+      "properties": {
+        "id": { "$ref": "#/$defs/finding_id" },
+        "title": { "type": "string", "minLength": 1 },
+        "severity": { "enum": ["Critical", "High", "Medium", "Low", "Informational"] },
+        "confidence": { "enum": ["High", "Medium", "Low"] },
+        "category": { "$ref": "#/$defs/category" },
+        "status": { "enum": ["New", "Confirmed", "Unverified", "Fixed", "Accepted", "Unresolved"] },
+        "location": { "$ref": "#/$defs/location" },
+        "additional_locations": { "type": "array", "items": { "$ref": "#/$defs/location" } },
+        "evidence": {
+          "type": "object",
+          "required": ["code"],
+          "properties": {
+            "language": { "type": "string" },
+            "code": { "type": "string", "minLength": 1 }
+          }
+        },
+        "explanation": { "type": "string", "minLength": 1 },
+        "trigger": { "type": "string", "minLength": 1 },
+        "impact": { "type": "string", "minLength": 1 },
+        "remediation": { "type": "string", "minLength": 1 },
+        "verification": { "type": "string", "minLength": 1 },
+        "root_cause": { "type": "string" },
+        "references": { "type": "array", "items": { "type": "string" } },
+        "fix_notes": { "type": "string", "description": "What changed when the status became Fixed/Unresolved. Original evidence is kept." }
+      }
+    }
+  }
+}

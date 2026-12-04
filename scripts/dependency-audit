@@ -1,0 +1,400 @@
+#!/usr/bin/env python3
+"""dependency-audit — run the project's own package-manager audit commands, read-only.
+
+Part of Deep Seek (https://github.com/cadinlafon/deep-seek-skill).
+
+This script never installs, updates, or fixes packages and never modifies the
+project. It only runs audit commands that read lockfiles/manifests, and only if
+the tool is already installed. Missing tools are reported, not installed.
+
+Network: most audit tools contact a vulnerability database or package registry.
+Use --dry-run to see the commands without running them, or --offline to skip
+everything that needs the network.
+
+Usage:
+  dependency-audit [TARGET] [--json] [--dry-run] [--offline] [--production-only]
+                   [--outdated] [--allow-repo-tools] [--timeout SECONDS]
+                   [--exclude DIR ...]
+
+Exit codes:
+  0  audits ran and reported no known vulnerabilities
+  1  at least one audit reported vulnerabilities
+  2  usage error
+  3  nothing could be audited (no supported manifests, or all tools missing/skipped/failed)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+from typing import Dict, List, Optional, Tuple
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+from deepseek_common import (  # noqa: E402
+    VERSION, add_common_exclude_arg, excluded_dirs_from_args, read_text, rel, walk_files, which,
+)
+
+SEVERITIES = ["critical", "high", "moderate", "medium", "low", "info", "unknown"]
+
+
+def empty_counts() -> Dict[str, int]:
+    return {s: 0 for s in SEVERITIES}
+
+
+def parse_npm_like(stdout: str) -> Tuple[Optional[Dict[str, int]], Optional[str]]:
+    """npm (v7+) and pnpm both expose metadata.vulnerabilities."""
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        # yarn v1 emits JSON lines; look for the auditSummary line.
+        for line in stdout.splitlines():
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if obj.get("type") == "auditSummary":
+                v = obj.get("data", {}).get("vulnerabilities", {})
+                counts = empty_counts()
+                for k, n in v.items():
+                    counts[k if k in counts else "unknown"] += int(n or 0)
+                return counts, None
+        return None, "could not parse JSON output"
+    if "error" in data and not data.get("metadata"):
+        err = data["error"]
+        return None, (err.get("summary") if isinstance(err, dict) else str(err))[:300]
+    vulns = data.get("metadata", {}).get("vulnerabilities")
+    if isinstance(vulns, dict):
+        counts = empty_counts()
+        for k, n in vulns.items():
+            if k == "total":
+                continue
+            counts[k if k in counts else "unknown"] += int(n or 0)
+        return counts, None
+    # yarn berry (`yarn npm audit --json`) emits one advisory object per line.
+    counts = empty_counts()
+    found = False
+    for line in stdout.splitlines():
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        sev = str(obj.get("children", {}).get("Severity", obj.get("severity", ""))).lower()
+        if sev:
+            counts[sev if sev in counts else "unknown"] += 1
+            found = True
+    return (counts, None) if found else (None, "unrecognized output format")
+
+
+def parse_pip_audit(stdout: str) -> Tuple[Optional[Dict[str, int]], Optional[str]]:
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return None, "could not parse JSON output"
+    deps = data.get("dependencies", data if isinstance(data, list) else [])
+    counts = empty_counts()
+    for dep in deps:
+        for _ in dep.get("vulns", []):
+            counts["unknown"] += 1  # pip-audit does not report severity
+    return counts, None
+
+
+def parse_cargo_audit(stdout: str) -> Tuple[Optional[Dict[str, int]], Optional[str]]:
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return None, "could not parse JSON output"
+    counts = empty_counts()
+    for _ in data.get("vulnerabilities", {}).get("list", []):
+        counts["unknown"] += 1  # RustSec severity comes from CVSS vectors; look up each advisory
+    return counts, None
+
+
+def parse_composer(stdout: str) -> Tuple[Optional[Dict[str, int]], Optional[str]]:
+    try:
+        data = json.loads(stdout)
+    except ValueError:
+        return None, "could not parse JSON output"
+    counts = empty_counts()
+    advisories = data.get("advisories", {})
+    if isinstance(advisories, dict):
+        for items in advisories.values():
+            for adv in (items.values() if isinstance(items, dict) else items):
+                sev = str(adv.get("severity") or "unknown").lower()
+                counts[sev if sev in counts else "unknown"] += 1
+    return counts, None
+
+
+def parse_govulncheck(stdout: str) -> Tuple[Optional[Dict[str, int]], Optional[str]]:
+    # `govulncheck -format json` streams JSON objects; findings with a function-level
+    # trace are reachable. Count unique OSV IDs.
+    ids = set()
+    decoder = json.JSONDecoder()
+    idx, n = 0, len(stdout)
+    while idx < n:
+        while idx < n and stdout[idx] in " \r\n\t":
+            idx += 1
+        if idx >= n:
+            break
+        try:
+            obj, idx = decoder.raw_decode(stdout, idx)
+        except ValueError:
+            return None, "could not parse JSON stream"
+        finding = obj.get("finding") if isinstance(obj, dict) else None
+        if finding and finding.get("osv"):
+            trace = finding.get("trace") or []
+            if trace and trace[0].get("function"):
+                ids.add(finding["osv"])
+    counts = empty_counts()
+    counts["unknown"] = len(ids)
+    return counts, None
+
+
+def parse_bundle_audit(stdout: str) -> Tuple[Optional[Dict[str, int]], Optional[str]]:
+    counts = empty_counts()
+    for m in re.finditer(r"^Criticality:\s*(\w+)", stdout, re.MULTILINE):
+        sev = m.group(1).lower()
+        counts[sev if sev in counts else "unknown"] += 1
+    return counts, None
+
+
+def requirements_fully_pinned(path: str) -> bool:
+    text = read_text(path, 2_000_000) or ""
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line or line.startswith("-"):
+            continue
+        if "==" not in line and " @ " not in line:
+            return False
+    return True
+
+
+def yarn_flavor(directory: str) -> str:
+    if os.path.exists(os.path.join(directory, ".yarnrc.yml")):
+        return "berry"
+    return "classic"
+
+
+def plan_audits(root: str, excluded, production_only: bool, allow_repo_tools: bool,
+                outdated: bool) -> Tuple[List[Dict], List[Dict]]:
+    """Return (planned commands, skipped checks)."""
+    planned: List[Dict] = []
+    skipped: List[Dict] = []
+    for path in walk_files(root, excluded):
+        name = os.path.basename(path)
+        d = os.path.dirname(path)
+        r = rel(path, root)
+        if name == "package-lock.json" or name == "npm-shrinkwrap.json":
+            cmd = ["npm", "audit", "--json", "--package-lock-only"]
+            if production_only:
+                cmd.append("--omit=dev")
+            planned.append({"ecosystem": "npm", "manifest": r, "cwd": d, "cmd": cmd, "parser": "npm", "network": True})
+            if outdated:
+                planned.append({"ecosystem": "npm", "manifest": r, "cwd": d, "cmd": ["npm", "outdated", "--json"],
+                                "parser": "outdated", "network": True})
+        elif name == "pnpm-lock.yaml":
+            cmd = ["pnpm", "audit", "--json"]
+            if production_only:
+                cmd.append("--prod")
+            planned.append({"ecosystem": "pnpm", "manifest": r, "cwd": d, "cmd": cmd, "parser": "npm", "network": True})
+        elif name == "yarn.lock":
+            if yarn_flavor(d) == "berry":
+                rc = read_text(os.path.join(d, ".yarnrc.yml"), 200_000) or ""
+                if "yarnPath" in rc and not allow_repo_tools:
+                    skipped.append({"check": f"yarn npm audit ({r})",
+                                    "reason": ".yarnrc.yml sets yarnPath, so running yarn would execute a Yarn binary committed "
+                                              "in the repository. Re-run with --allow-repo-tools after reviewing it."})
+                    continue
+                cmd = ["yarn", "npm", "audit", "--json", "--recursive"]
+                if production_only:
+                    cmd += ["--environment", "production"]
+            else:
+                cmd = ["yarn", "audit", "--json"]
+                if production_only:
+                    cmd += ["--groups", "dependencies"]
+            planned.append({"ecosystem": "yarn", "manifest": r, "cwd": d, "cmd": cmd, "parser": "npm", "network": True})
+        elif re.match(r"^requirements[\w.\-]*\.txt$", name):
+            if requirements_fully_pinned(path):
+                planned.append({"ecosystem": "python", "manifest": r, "cwd": d,
+                                "cmd": ["pip-audit", "-r", name, "--no-deps", "--disable-pip", "--format", "json", "--progress-spinner", "off"],
+                                "parser": "pip", "network": True})
+            else:
+                skipped.append({"check": f"pip-audit ({r})",
+                                "reason": "requirements are not fully pinned with ==; auditing them would require pip to resolve and "
+                                          "install packages into a temporary environment. Audit a pinned lock/export instead, or run "
+                                          "pip-audit manually with the user's approval."})
+        elif name in ("poetry.lock", "uv.lock", "Pipfile.lock"):
+            skipped.append({"check": f"Python lockfile audit ({r})",
+                            "reason": f"{name} is not read directly by pip-audit. Export pinned requirements "
+                                      "(e.g. `poetry export` / `uv export`) with user approval, then audit that file."})
+        elif name == "Cargo.lock":
+            planned.append({"ecosystem": "cargo", "manifest": r, "cwd": d, "cmd": ["cargo", "audit", "--json"],
+                            "parser": "cargo", "network": True, "requires_subcommand": "cargo-audit"})
+        elif name == "go.mod":
+            planned.append({"ecosystem": "go", "manifest": r, "cwd": d, "cmd": ["govulncheck", "-format", "json", "./..."],
+                            "parser": "govulncheck", "network": True})
+        elif name == "composer.lock":
+            planned.append({"ecosystem": "composer", "manifest": r, "cwd": d,
+                            "cmd": ["composer", "audit", "--format=json", "--locked", "--no-interaction"]
+                            + (["--no-dev"] if production_only else []),
+                            "parser": "composer", "network": True})
+        elif name == "Gemfile.lock":
+            planned.append({"ecosystem": "ruby", "manifest": r, "cwd": d, "cmd": ["bundle-audit", "check"],
+                            "parser": "bundle", "network": False})
+        elif name in ("pom.xml", "build.gradle", "build.gradle.kts"):
+            skipped.append({"check": f"JVM dependency audit ({r})",
+                            "reason": "Maven/Gradle have no built-in vulnerability audit. Use OWASP Dependency-Check, "
+                                      "Dependabot, or Snyk if the project already has one configured."})
+        elif name == "package.json":
+            siblings = set(os.listdir(d))
+            if not siblings & {"package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn.lock", "bun.lockb", "bun.lock"}:
+                # Only report missing lockfiles for directories that are not workspace members of a parent lockfile.
+                skipped.append({"check": f"npm-family audit ({r})",
+                                "reason": "no lockfile next to package.json (may be a workspace member covered by a root lockfile, "
+                                          "or the project does not commit a lockfile)."})
+        elif name in ("bun.lockb", "bun.lock"):
+            skipped.append({"check": f"Bun audit ({r})",
+                            "reason": "Bun lockfile detected; run `bun audit` manually if available in the installed Bun version."})
+    return planned, skipped
+
+
+def run_command(entry: Dict, timeout: int) -> Dict:
+    exe = entry["cmd"][0]
+    result = {"ecosystem": entry["ecosystem"], "manifest": entry["manifest"], "command": " ".join(entry["cmd"])}
+    if not which(exe):
+        result.update(status="tool-missing", detail=f"'{exe}' is not installed or not on PATH (not installed by this script).")
+        return result
+    if entry.get("requires_subcommand") and not which(entry["requires_subcommand"]):
+        result.update(status="tool-missing", detail=f"'{entry['requires_subcommand']}' is not installed.")
+        return result
+    env = dict(os.environ)
+    env.setdefault("NO_COLOR", "1")
+    env["npm_config_update_notifier"] = "false"
+    env["COREPACK_ENABLE_DOWNLOAD_PROMPT"] = "0"
+    try:
+        proc = subprocess.run(entry["cmd"], cwd=entry["cwd"], capture_output=True, text=True,
+                              timeout=timeout, env=env, stdin=subprocess.DEVNULL, check=False)
+    except subprocess.TimeoutExpired:
+        result.update(status="timeout", detail=f"timed out after {timeout}s")
+        return result
+    except OSError as exc:
+        result.update(status="error", detail=str(exc))
+        return result
+
+    result["exit_code"] = proc.returncode
+    if entry["parser"] == "outdated":
+        try:
+            data = json.loads(proc.stdout or "{}")
+            result.update(status="ok", kind="outdated", outdated_count=len(data),
+                          detail="Outdated packages are NOT vulnerabilities by themselves.")
+        except ValueError:
+            result.update(status="error", detail="could not parse npm outdated output")
+        return result
+
+    parser = {"npm": parse_npm_like, "pip": parse_pip_audit, "cargo": parse_cargo_audit,
+              "composer": parse_composer, "govulncheck": parse_govulncheck, "bundle": parse_bundle_audit}[entry["parser"]]
+    counts, err = parser(proc.stdout or "")
+    if counts is None:
+        stderr_tail = (proc.stderr or "").strip().splitlines()[-3:]
+        result.update(status="error", detail=f"{err}; stderr: {' | '.join(stderr_tail)[:400]}")
+        return result
+    total = sum(counts.values())
+    result.update(status="ok", kind="vulnerabilities", counts={k: v for k, v in counts.items() if v}, total=total)
+    if entry["parser"] == "pip":
+        result["detail"] = "pip-audit does not report severity; look up each advisory."
+    if entry["parser"] == "govulncheck":
+        result["detail"] = "Counts only vulnerabilities whose vulnerable functions are reachable from your code."
+    return result
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="dependency-audit",
+        description="Run installed package-manager audit tools against lockfiles (read-only, never installs or fixes).",
+    )
+    parser.add_argument("target", nargs="?", default=".", help="Directory to audit (default: current directory).")
+    parser.add_argument("--json", action="store_true", help="Output JSON.")
+    parser.add_argument("--dry-run", action="store_true", help="Show which commands would run, without running them.")
+    parser.add_argument("--offline", action="store_true", help="Skip commands that need network access.")
+    parser.add_argument("--production-only", action="store_true", help="Exclude dev dependencies where the tool supports it.")
+    parser.add_argument("--outdated", action="store_true", help="Also list outdated npm packages (reported separately from vulnerabilities).")
+    parser.add_argument("--allow-repo-tools", action="store_true",
+                        help="Allow running package-manager binaries committed in the repository (e.g. Yarn yarnPath).")
+    parser.add_argument("--timeout", type=int, default=180, help="Per-command timeout in seconds (default 180).")
+    add_common_exclude_arg(parser)
+    parser.add_argument("--version", action="version", version=f"dependency-audit {VERSION}")
+    args = parser.parse_args(argv)
+
+    if not os.path.isdir(args.target):
+        print(f"dependency-audit: error: target is not a directory: {args.target}", file=sys.stderr)
+        return 2
+    root = os.path.abspath(args.target)
+    planned, skipped = plan_audits(root, excluded_dirs_from_args(args.exclude), args.production_only,
+                                   args.allow_repo_tools, args.outdated)
+
+    results: List[Dict] = []
+    for entry in planned:
+        if args.dry_run:
+            results.append({"ecosystem": entry["ecosystem"], "manifest": entry["manifest"],
+                            "command": " ".join(entry["cmd"]), "status": "dry-run",
+                            "detail": f"would run in {rel(entry['cwd'], root) or '.'}"
+                                      + (" (needs network)" if entry["network"] else "")})
+            continue
+        if args.offline and entry["network"]:
+            skipped.append({"check": " ".join(entry["cmd"]) + f" ({entry['manifest']})", "reason": "--offline: command needs network access"})
+            continue
+        results.append(run_command(entry, args.timeout))
+
+    vuln_total = sum(r.get("total", 0) for r in results if r.get("kind") == "vulnerabilities")
+    ran_ok = [r for r in results if r.get("status") == "ok" and r.get("kind") == "vulnerabilities"]
+    report = {
+        "tool": "dependency-audit", "version": VERSION, "target": root,
+        "dry_run": args.dry_run, "results": results, "skipped": skipped,
+        "vulnerabilities_reported": vuln_total,
+        "notes": [
+            "Advisory counts are leads. Check reachability and dependency type before assigning severity.",
+            "Outdated packages are not vulnerabilities unless an advisory or end-of-life status applies.",
+            "No packages were installed, updated, or fixed.",
+        ],
+    }
+
+    if args.json:
+        json.dump(report, sys.stdout, indent=2)
+        print()
+    else:
+        print(f"Deep Seek dependency-audit v{VERSION}")
+        print(f"Target: {root}{'  (dry run)' if args.dry_run else ''}\n")
+        if not results and not skipped:
+            print("No supported manifests or lockfiles found.")
+        for r in results:
+            line = f"[{r['status']}] {r['ecosystem']} — {r['manifest']}\n    $ {r['command']}"
+            print(line)
+            if r.get("kind") == "vulnerabilities":
+                counts = ", ".join(f"{k}: {v}" for k, v in r["counts"].items()) or "none"
+                print(f"    vulnerabilities reported: {r['total']} ({counts})")
+            if r.get("kind") == "outdated":
+                print(f"    outdated packages: {r['outdated_count']}")
+            if r.get("detail"):
+                print(f"    {r['detail']}")
+        if skipped:
+            print("\nSkipped checks:")
+            for s in skipped:
+                print(f"  - {s['check']}: {s['reason']}")
+        print()
+        for note in report["notes"]:
+            print(f"Note: {note}")
+
+    if args.dry_run:
+        return 0 if planned else 3
+    if vuln_total > 0:
+        return 1
+    if not ran_ok:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

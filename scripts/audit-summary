@@ -1,0 +1,754 @@
+#!/usr/bin/env python3
+"""audit-summary — validate a Deep Seek JSON report, compute statistics, and
+render it as Markdown, HTML, or normalized JSON.
+
+Part of Deep Seek (https://github.com/cadinlafon/deep-seek-skill).
+Reads one JSON file. Writes only to stdout, or to the file given with -o.
+
+Usage:
+  audit-summary REPORT.json                         # validate + print statistics
+  audit-summary REPORT.json --format md   [-o FILE] # render Markdown
+  audit-summary REPORT.json --format html [-o FILE] # render self-contained HTML
+  audit-summary REPORT.json --format json [-o FILE] # normalized, sorted JSON (+ statistics)
+  audit-summary REPORT.json --compare PREVIOUS.json # match findings against an earlier report
+  audit-summary --template                          # print an empty report skeleton
+
+Exit codes:
+  0  report is valid (output produced)
+  1  report failed validation (errors printed to stderr; nothing rendered)
+  2  usage or I/O error
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import json
+import os
+import re
+import sys
+from typing import Dict, List, Optional, Tuple
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+from deepseek_common import VERSION  # noqa: E402
+
+SEVERITIES = ["Critical", "High", "Medium", "Low", "Informational"]
+CONFIDENCES = ["High", "Medium", "Low"]
+STATUSES = ["New", "Confirmed", "Unverified", "Fixed", "Accepted", "Unresolved"]
+MODES = ["Full Audit", "Security Audit", "Bug Hunt", "Deep Investigation", "Change Review"]
+DEPTHS = ["Quick", "Standard", "Deep"]
+CATEGORIES = {
+    "SEC": "Security",
+    "BUG": "Bugs and application logic",
+    "ARC": "Architecture and maintainability",
+    "DATA": "Data integrity and database security",
+    "API": "API and external integrations",
+    "PERF": "Performance and resource management",
+    "DEP": "Dependencies and supply chain",
+    "CFG": "Configuration and deployment",
+    "A11Y": "Accessibility and compatibility",
+    "CON": "Code consistency and duplication",
+    "TEST": "Testing and coverage",
+    "OPS": "Operational reliability and error handling",
+}
+ID_RE = re.compile(r"^DS-(%s)-[0-9]{3,}$" % "|".join(CATEGORIES))
+FINDING_TEXT_FIELDS = ["title", "explanation", "trigger", "impact", "remediation", "verification"]
+
+# Secret-shaped strings that must never appear in a report (evidence should be redacted).
+UNREDACTED_SECRET_PATTERNS = [
+    re.compile(r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"),
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
+    re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}\b"),
+    re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b"),
+    re.compile(r"-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----\s*[A-Za-z0-9+/=]{20,}"),
+    re.compile(r"\bglpat-[A-Za-z0-9\-_]{20,}\b"),
+]
+
+
+TEMPLATE = {
+    "schema_version": "1.0",
+    "tool": {"name": "deep-seek", "version": VERSION},
+    "audit": {
+        "title": "Deep Seek Audit Report",
+        "target": "",
+        "mode": "Full Audit",
+        "depth": "Deep",
+        "scope_notes": "",
+        "categories": list(CATEGORIES),
+        "commit": "",
+        "date": "",
+        "auditor": "",
+    },
+    "summary": {"executive_summary": "", "root_causes": []},
+    "findings": [],
+    "unverified_concerns": [],
+    "coverage": {
+        "files_reviewed": [],
+        "files_excluded": [],
+        "categories_completed": [],
+        "categories_skipped": [],
+        "tools_executed": [],
+        "tests_executed": [],
+        "checks_skipped": [],
+    },
+    "limitations": [],
+}
+
+
+# --------------------------------------------------------------------------- validation
+
+def _req(obj: Dict, key: str, typ, where: str, errors: List[str], allow_empty: bool = True):
+    if not isinstance(obj, dict) or key not in obj:
+        errors.append(f"{where}: missing required field '{key}'")
+        return None
+    val = obj[key]
+    if not isinstance(val, typ):
+        errors.append(f"{where}.{key}: expected {getattr(typ, '__name__', typ)}, got {type(val).__name__}")
+        return None
+    if not allow_empty and isinstance(val, str) and not val.strip():
+        errors.append(f"{where}.{key}: must not be empty")
+    return val
+
+
+def _validate_location(loc, where: str, errors: List[str]) -> None:
+    if not isinstance(loc, dict):
+        errors.append(f"{where}: expected object")
+        return
+    _req(loc, "file", str, where, errors, allow_empty=False)
+    for key in ("start_line", "end_line"):
+        if key in loc and (not isinstance(loc[key], int) or isinstance(loc[key], bool) or loc[key] < 1):
+            errors.append(f"{where}.{key}: must be a positive integer")
+    if isinstance(loc.get("start_line"), int) and isinstance(loc.get("end_line"), int) and loc["end_line"] < loc["start_line"]:
+        errors.append(f"{where}: end_line is before start_line")
+
+
+def validate(report) -> Tuple[List[str], List[str]]:
+    """Return (errors, warnings)."""
+    errors: List[str] = []
+    warnings: List[str] = []
+    if not isinstance(report, dict):
+        return ["report: top level must be a JSON object"], warnings
+    if report.get("schema_version") != "1.0":
+        errors.append("schema_version: must be \"1.0\"")
+
+    audit = _req(report, "audit", dict, "report", errors)
+    if audit is not None:
+        _req(audit, "target", str, "audit", errors, allow_empty=False)
+        if audit.get("mode") not in MODES:
+            errors.append(f"audit.mode: must be one of {MODES}")
+        if audit.get("depth") not in DEPTHS:
+            errors.append(f"audit.depth: must be one of {DEPTHS}")
+        for c in audit.get("categories", []) or []:
+            if c not in CATEGORIES:
+                errors.append(f"audit.categories: unknown category code '{c}'")
+
+    summary = _req(report, "summary", dict, "report", errors)
+    if summary is not None:
+        _req(summary, "executive_summary", str, "summary", errors, allow_empty=False)
+
+    findings = _req(report, "findings", list, "report", errors)
+    ids = set()
+    if findings is not None:
+        for i, f in enumerate(findings):
+            where = f"findings[{i}]"
+            if not isinstance(f, dict):
+                errors.append(f"{where}: expected object")
+                continue
+            fid = f.get("id")
+            if not isinstance(fid, str) or not ID_RE.match(fid):
+                errors.append(f"{where}.id: must match DS-<CATEGORY>-<NNN> (got {fid!r})")
+            elif fid in ids:
+                errors.append(f"{where}.id: duplicate finding id {fid}")
+            else:
+                ids.add(fid)
+                if f.get("category") in CATEGORIES and fid.split("-")[1] != f.get("category"):
+                    warnings.append(f"{where}: id prefix {fid.split('-')[1]} does not match category {f.get('category')}")
+            if f.get("severity") not in SEVERITIES:
+                errors.append(f"{where}.severity: must be one of {SEVERITIES}")
+            if f.get("confidence") not in CONFIDENCES:
+                errors.append(f"{where}.confidence: must be one of {CONFIDENCES}")
+            if f.get("category") not in CATEGORIES:
+                errors.append(f"{where}.category: must be one of {list(CATEGORIES)}")
+            if f.get("status") not in STATUSES:
+                errors.append(f"{where}.status: must be one of {STATUSES}")
+            for key in FINDING_TEXT_FIELDS:
+                _req(f, key, str, where, errors, allow_empty=False)
+            if "location" in f:
+                _validate_location(f["location"], f"{where}.location", errors)
+                if "start_line" not in (f.get("location") or {}):
+                    warnings.append(f"{where}.location: no start_line — findings should cite exact lines")
+            else:
+                errors.append(f"{where}: missing required field 'location'")
+            for j, loc in enumerate(f.get("additional_locations", []) or []):
+                _validate_location(loc, f"{where}.additional_locations[{j}]", errors)
+            ev = _req(f, "evidence", dict, where, errors)
+            if ev is not None:
+                _req(ev, "code", str, f"{where}.evidence", errors, allow_empty=False)
+            if f.get("confidence") == "Low" and f.get("status") == "Confirmed":
+                warnings.append(f"{where}: Low confidence finding marked Confirmed — consider Unverified")
+            blob = json.dumps(f)
+            for pat in UNREDACTED_SECRET_PATTERNS:
+                if pat.search(blob):
+                    errors.append(f"{where}: contains what looks like an unredacted secret — redact it before export")
+                    break
+
+    if summary is not None:
+        for k, rc in enumerate(summary.get("root_causes", []) or []):
+            if not isinstance(rc, dict):
+                errors.append(f"summary.root_causes[{k}]: expected object")
+                continue
+            for fid in rc.get("finding_ids", []) or []:
+                if fid not in ids:
+                    errors.append(f"summary.root_causes[{k}]: references unknown finding id {fid}")
+
+    for k, uc in enumerate(report.get("unverified_concerns", []) or []):
+        where = f"unverified_concerns[{k}]"
+        if not isinstance(uc, dict):
+            errors.append(f"{where}: expected object")
+            continue
+        for key in ("title", "description", "what_would_confirm"):
+            _req(uc, key, str, where, errors, allow_empty=False)
+        if uc.get("category") not in CATEGORIES:
+            errors.append(f"{where}.category: must be one of {list(CATEGORIES)}")
+        if "location" in uc:
+            _validate_location(uc["location"], f"{where}.location", errors)
+
+    cov = _req(report, "coverage", dict, "report", errors)
+    if cov is not None:
+        for key in ("files_reviewed", "categories_completed", "categories_skipped", "tools_executed", "tests_executed"):
+            _req(cov, key, list, "coverage", errors)
+        for c in cov.get("categories_completed", []) or []:
+            if c not in CATEGORIES:
+                errors.append(f"coverage.categories_completed: unknown category '{c}'")
+        for s in cov.get("categories_skipped", []) or []:
+            if not isinstance(s, dict) or s.get("category") not in CATEGORIES or not s.get("reason"):
+                errors.append("coverage.categories_skipped: each entry needs a valid category and a reason")
+        for t in cov.get("tools_executed", []) or []:
+            if not isinstance(t, dict) or not t.get("name") or not t.get("result"):
+                errors.append("coverage.tools_executed: each entry needs name and result")
+        for t in cov.get("tests_executed", []) or []:
+            if not isinstance(t, dict) or not t.get("command") or not t.get("result"):
+                errors.append("coverage.tests_executed: each entry needs command and result")
+        if not cov.get("files_reviewed"):
+            warnings.append("coverage.files_reviewed is empty — list the files actually reviewed")
+
+    lim = _req(report, "limitations", list, "report", errors)
+    if lim is not None and not lim:
+        warnings.append("limitations is empty — every audit has limitations; state them")
+
+    text = json.dumps(report).lower()
+    for phrase in ("completely secure", "fully secure", "bug-free", "no vulnerabilities exist", "100% secure"):
+        if phrase in text:
+            warnings.append(f"report contains the phrase '{phrase}' — Deep Seek reports must not claim absolute security")
+    return errors, warnings
+
+
+# --------------------------------------------------------------------------- statistics
+
+def sort_findings(findings: List[Dict]) -> List[Dict]:
+    return sorted(findings, key=lambda f: (SEVERITIES.index(f["severity"]), CONFIDENCES.index(f["confidence"]), f["id"]))
+
+
+def statistics(report: Dict) -> Dict:
+    findings = report.get("findings", [])
+    by_sev = {s: 0 for s in SEVERITIES}
+    by_conf = {c: 0 for c in CONFIDENCES}
+    by_status = {s: 0 for s in STATUSES}
+    by_cat = {c: 0 for c in CATEGORIES}
+    for f in findings:
+        by_sev[f["severity"]] += 1
+        by_conf[f["confidence"]] += 1
+        by_status[f["status"]] += 1
+        by_cat[f["category"]] += 1
+    cov = report.get("coverage", {})
+    in_scope = report.get("audit", {}).get("categories") or list(CATEGORIES)
+    completed = [c for c in cov.get("categories_completed", []) if c in in_scope]
+    return {
+        "total_findings": len(findings),
+        "open_findings": sum(1 for f in findings if f["status"] not in ("Fixed", "Accepted")),
+        "by_severity": by_sev,
+        "by_confidence": by_conf,
+        "by_status": by_status,
+        "by_category": {c: n for c, n in by_cat.items() if n},
+        "unverified_concerns": len(report.get("unverified_concerns", []) or []),
+        "categories_in_scope": len(in_scope),
+        "categories_completed": len(completed),
+        "category_coverage_percent": round(100 * len(completed) / len(in_scope), 1) if in_scope else 0.0,
+        "files_reviewed": len(cov.get("files_reviewed", []) or []),
+        "files_excluded": len(cov.get("files_excluded", []) or []),
+        "tools_executed": len(cov.get("tools_executed", []) or []),
+        "tests_executed": len(cov.get("tests_executed", []) or []),
+    }
+
+
+def loc_str(loc: Dict) -> str:
+    s = loc["file"]
+    if loc.get("start_line"):
+        s += f":{loc['start_line']}"
+        if loc.get("end_line") and loc["end_line"] != loc["start_line"]:
+            s += f"-{loc['end_line']}"
+    return s
+
+
+# --------------------------------------------------------------------------- markdown
+
+def _md_escape_cell(text: str) -> str:
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+def _fence(code: str) -> str:
+    longest = max((len(m) for m in re.findall(r"`+", code)), default=0)
+    return "`" * max(3, longest + 1)
+
+
+def render_markdown(report: Dict) -> str:
+    st = statistics(report)
+    a = report["audit"]
+    cov = report["coverage"]
+    out: List[str] = []
+    w = out.append
+    w(f"# {a.get('title') or 'Deep Seek Audit Report'}\n")
+    meta = [("Target", a["target"]), ("Mode", a["mode"]), ("Depth", a["depth"])]
+    for key, label in (("commit", "Commit"), ("date", "Date"), ("auditor", "Auditor"), ("previous_report", "Previous report")):
+        if a.get(key):
+            meta.append((label, a[key]))
+    w("| | |\n|---|---|")
+    for k, v in meta:
+        w(f"| **{k}** | {_md_escape_cell(v)} |")
+    if a.get("scope_notes"):
+        w(f"\n**Scope:** {a['scope_notes']}")
+    w("\n> Deep Seek reports what was reviewed and what was found. It does not certify that the software is secure or free of defects.\n")
+
+    w("## Executive summary\n")
+    w(report["summary"]["executive_summary"].strip() + "\n")
+
+    w("## Statistics\n")
+    w(f"- **Findings:** {st['total_findings']} ({st['open_findings']} open)")
+    w(f"- **Unverified concerns:** {st['unverified_concerns']}")
+    w(f"- **Categories completed:** {st['categories_completed']} of {st['categories_in_scope']} in scope ({st['category_coverage_percent']}%)")
+    w(f"- **Files reviewed:** {st['files_reviewed']} · **excluded:** {st['files_excluded']}")
+    w(f"- **Tools executed:** {st['tools_executed']} · **test runs:** {st['tests_executed']}\n")
+
+    w("### Findings by severity\n")
+    w("| Severity | Count |\n|---|---|")
+    for s in SEVERITIES:
+        w(f"| {s} | {st['by_severity'][s]} |")
+    w("")
+    w("### Findings by category\n")
+    if st["by_category"]:
+        w("| Category | Count |\n|---|---|")
+        for c, n in st["by_category"].items():
+            w(f"| {CATEGORIES[c]} (`{c}`) | {n} |")
+    else:
+        w("No findings.")
+    w("")
+
+    findings = sort_findings(report["findings"])
+    if findings:
+        w("### Finding index\n")
+        w("| ID | Severity | Confidence | Status | Title | Location |\n|---|---|---|---|---|---|")
+        for f in findings:
+            w(f"| [{f['id']}](#{f['id'].lower()}) | {f['severity']} | {f['confidence']} | {f['status']} | "
+              f"{_md_escape_cell(f['title'])} | `{_md_escape_cell(loc_str(f['location']))}` |")
+        w("")
+
+    rcs = report["summary"].get("root_causes") or []
+    if rcs:
+        w("## Root causes\n")
+        for rc in rcs:
+            w(f"- **{rc['title']}** — {rc['description']} (findings: {', '.join(rc['finding_ids'])})")
+        w("")
+
+    w("## Findings\n")
+    if not findings:
+        w("No findings met the evidence and verification bar for this audit's scope.\n")
+    for f in findings:
+        w(f"### {f['id']}\n")
+        w(f"**{f['title']}**\n")
+        w("| Severity | Confidence | Category | Status |\n|---|---|---|---|")
+        w(f"| {f['severity']} | {f['confidence']} | {CATEGORIES[f['category']]} | {f['status']} |\n")
+        locs = [f["location"]] + list(f.get("additional_locations") or [])
+        w("**Location:** " + ", ".join(f"`{loc_str(l)}`" for l in locs) + "\n")
+        ev = f["evidence"]
+        fence = _fence(ev["code"])
+        w("**Evidence:**\n")
+        w(f"{fence}{ev.get('language', '')}\n{ev['code'].rstrip()}\n{fence}\n")
+        w(f"**Explanation:** {f['explanation']}\n")
+        w(f"**Trigger conditions:** {f['trigger']}\n")
+        w(f"**Impact:** {f['impact']}\n")
+        w(f"**Recommended remediation:** {f['remediation']}\n")
+        w(f"**Verification performed:** {f['verification']}\n")
+        if f.get("root_cause"):
+            w(f"**Root cause:** {f['root_cause']}\n")
+        if f.get("fix_notes"):
+            w(f"**Fix notes:** {f['fix_notes']}\n")
+        if f.get("references"):
+            w("**References:** " + ", ".join(f["references"]) + "\n")
+
+    w("## Unverified concerns\n")
+    ucs = report.get("unverified_concerns") or []
+    if not ucs:
+        w("None recorded.\n")
+    for uc in ucs:
+        where = f" — `{loc_str(uc['location'])}`" if uc.get("location") else ""
+        prefix = f"{uc['id']}: " if uc.get("id") else ""
+        w(f"- **{prefix}{uc['title']}** ({CATEGORIES[uc['category']]}){where}  ")
+        w(f"  {uc['description']}  ")
+        w(f"  *Would confirm:* {uc['what_would_confirm']}")
+    w("")
+
+    w("## Coverage\n")
+    w("### Categories\n")
+    w("- **Completed:** " + (", ".join(f"{CATEGORIES[c]} (`{c}`)" for c in cov["categories_completed"]) or "none"))
+    if cov["categories_skipped"]:
+        w("- **Skipped:**")
+        for s in cov["categories_skipped"]:
+            w(f"  - {CATEGORIES[s['category']]} (`{s['category']}`): {s['reason']}")
+    else:
+        w("- **Skipped:** none")
+    w("")
+    w("### Tools executed\n")
+    if cov["tools_executed"]:
+        w("| Tool | Command | Result |\n|---|---|---|")
+        for t in cov["tools_executed"]:
+            w(f"| {_md_escape_cell(t['name'])} | `{_md_escape_cell(t.get('command', ''))}` | {_md_escape_cell(t['result'])} |")
+    else:
+        w("None.")
+    w("")
+    w("### Tests executed\n")
+    if cov["tests_executed"]:
+        w("| Command | Result |\n|---|---|")
+        for t in cov["tests_executed"]:
+            w(f"| `{_md_escape_cell(t['command'])}` | {_md_escape_cell(t['result'])} |")
+    else:
+        w("No tests were executed.")
+    w("")
+    if cov.get("checks_skipped"):
+        w("### Checks skipped\n")
+        for c in cov["checks_skipped"]:
+            w(f"- **{c['name']}:** {c['reason']}")
+        w("")
+    w("### Files reviewed\n")
+    if cov["files_reviewed"]:
+        w("<details><summary>" + f"{len(cov['files_reviewed'])} files" + "</summary>\n")
+        for p in cov["files_reviewed"]:
+            w(f"- `{p}`")
+        w("\n</details>\n")
+    else:
+        w("Not recorded.\n")
+    w("### Files excluded\n")
+    if cov.get("files_excluded"):
+        for e in cov["files_excluded"]:
+            w(f"- `{e['path']}` — {e['reason']}")
+    else:
+        w("None recorded.")
+    w("")
+    w("## Limitations\n")
+    for lim in report["limitations"] or ["None recorded."]:
+        w(f"- {lim}")
+    w("")
+    tool = report.get("tool") or {}
+    w(f"---\n*Generated by Deep Seek {tool.get('version', VERSION)} · audit-summary {VERSION}*")
+    return "\n".join(out) + "\n"
+
+
+# --------------------------------------------------------------------------- html
+
+CSS = """
+:root{--fg:#1d2330;--muted:#5b6475;--bg:#ffffff;--panel:#f5f7fa;--border:#dfe3ea;--code:#f0f2f5;
+--crit:#b42318;--high:#c4320a;--med:#b54708;--low:#175cd3;--info:#475467}
+@media (prefers-color-scheme:dark){:root{--fg:#e6e9ef;--muted:#a3abba;--bg:#12151b;--panel:#1a1f27;--border:#2b3240;--code:#1f2530;
+--crit:#f97066;--high:#fd853a;--med:#fdb022;--low:#53b1fd;--info:#98a2b3}}
+*{box-sizing:border-box}body{font:15px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+color:var(--fg);background:var(--bg);margin:0}main{max-width:980px;margin:0 auto;padding:32px 20px 64px}
+h1{font-size:28px;margin:0 0 12px}h2{font-size:21px;margin:36px 0 12px;padding-bottom:6px;border-bottom:1px solid var(--border)}
+h3{font-size:17px;margin:24px 0 8px}table{border-collapse:collapse;width:100%;margin:8px 0 16px;font-size:14px}
+th,td{border:1px solid var(--border);padding:6px 10px;text-align:left;vertical-align:top}th{background:var(--panel)}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+code{background:var(--code);padding:1px 4px;border-radius:4px}pre{background:var(--code);padding:12px;border-radius:6px;overflow:auto}
+pre code{background:none;padding:0}.note{color:var(--muted);border-left:3px solid var(--border);padding-left:12px}
+.finding{border:1px solid var(--border);border-radius:8px;padding:4px 18px 10px;margin:18px 0;background:var(--bg)}
+.sev{display:inline-block;font-weight:600;font-size:12px;padding:2px 8px;border-radius:999px;color:#fff}
+.sev-Critical{background:var(--crit)}.sev-High{background:var(--high)}.sev-Medium{background:var(--med)}
+.sev-Low{background:var(--low)}.sev-Informational{background:var(--info)}
+dl{display:grid;grid-template-columns:200px 1fr;gap:6px 16px;margin:10px 0}dt{font-weight:600;color:var(--muted)}dd{margin:0}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin:12px 0}
+.stat{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:10px 12px}
+.stat b{display:block;font-size:22px}footer{color:var(--muted);font-size:13px;margin-top:40px}
+@media print{.finding{break-inside:avoid}}
+"""
+
+
+def render_html(report: Dict) -> str:
+    e = lambda s: html.escape(str(s), quote=True)  # noqa: E731
+    st = statistics(report)
+    a = report["audit"]
+    cov = report["coverage"]
+    title = a.get("title") or "Deep Seek Audit Report"
+    p: List[str] = []
+    w = p.append
+    w("<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">")
+    w("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    w(f"<title>{e(title)}</title><style>{CSS}</style></head><body><main>")
+    w(f"<h1>{e(title)}</h1><table>")
+    rows = [("Target", a["target"]), ("Mode", a["mode"]), ("Depth", a["depth"])]
+    for key, label in (("commit", "Commit"), ("date", "Date"), ("auditor", "Auditor"), ("previous_report", "Previous report")):
+        if a.get(key):
+            rows.append((label, a[key]))
+    for k, v in rows:
+        w(f"<tr><th>{e(k)}</th><td>{e(v)}</td></tr>")
+    w("</table>")
+    if a.get("scope_notes"):
+        w(f"<p><strong>Scope:</strong> {e(a['scope_notes'])}</p>")
+    w("<p class=\"note\">Deep Seek reports what was reviewed and what was found. It does not certify that the software is secure or free of defects.</p>")
+    w("<h2>Executive summary</h2>")
+    for para in report["summary"]["executive_summary"].strip().split("\n\n"):
+        w(f"<p>{e(para)}</p>")
+    w("<h2>Statistics</h2><div class=\"stats\">")
+    for label, val in (("Findings", st["total_findings"]), ("Open", st["open_findings"]),
+                       ("Unverified concerns", st["unverified_concerns"]),
+                       ("Category coverage", f"{st['categories_completed']}/{st['categories_in_scope']}"),
+                       ("Files reviewed", st["files_reviewed"]), ("Tools run", st["tools_executed"])):
+        w(f"<div class=\"stat\"><b>{e(val)}</b>{e(label)}</div>")
+    w("</div><h3>Findings by severity</h3><table><tr><th>Severity</th><th>Count</th></tr>")
+    for s in SEVERITIES:
+        w(f"<tr><td><span class=\"sev sev-{s}\">{s}</span></td><td>{st['by_severity'][s]}</td></tr>")
+    w("</table><h3>Findings by category</h3>")
+    if st["by_category"]:
+        w("<table><tr><th>Category</th><th>Count</th></tr>")
+        for c, n in st["by_category"].items():
+            w(f"<tr><td>{e(CATEGORIES[c])} (<code>{c}</code>)</td><td>{n}</td></tr>")
+        w("</table>")
+    else:
+        w("<p>No findings.</p>")
+    findings = sort_findings(report["findings"])
+    if findings:
+        w("<h3>Finding index</h3><table><tr><th>ID</th><th>Severity</th><th>Confidence</th><th>Status</th><th>Title</th><th>Location</th></tr>")
+        for f in findings:
+            w(f"<tr><td><a href=\"#{e(f['id'].lower())}\">{e(f['id'])}</a></td><td><span class=\"sev sev-{f['severity']}\">{f['severity']}</span></td>"
+              f"<td>{e(f['confidence'])}</td><td>{e(f['status'])}</td><td>{e(f['title'])}</td><td><code>{e(loc_str(f['location']))}</code></td></tr>")
+        w("</table>")
+    rcs = report["summary"].get("root_causes") or []
+    if rcs:
+        w("<h2>Root causes</h2><ul>")
+        for rc in rcs:
+            w(f"<li><strong>{e(rc['title'])}</strong> — {e(rc['description'])} (findings: {e(', '.join(rc['finding_ids']))})</li>")
+        w("</ul>")
+    w("<h2>Findings</h2>")
+    if not findings:
+        w("<p>No findings met the evidence and verification bar for this audit's scope.</p>")
+    for f in findings:
+        locs = [f["location"]] + list(f.get("additional_locations") or [])
+        w(f"<section class=\"finding\" id=\"{e(f['id'].lower())}\"><h3>{e(f['id'])} — {e(f['title'])}</h3>")
+        w(f"<p><span class=\"sev sev-{f['severity']}\">{f['severity']}</span> &nbsp;Confidence: <strong>{e(f['confidence'])}</strong>"
+          f" &nbsp;·&nbsp; {e(CATEGORIES[f['category']])} &nbsp;·&nbsp; Status: <strong>{e(f['status'])}</strong></p>")
+        w("<p><strong>Location:</strong> " + ", ".join(f"<code>{e(loc_str(l))}</code>" for l in locs) + "</p>")
+        lang = f.get("evidence", {}).get("language", "")
+        w(f"<pre><code class=\"language-{e(lang)}\">{e(f['evidence']['code'].rstrip())}</code></pre><dl>")
+        for label, key in (("Explanation", "explanation"), ("Trigger conditions", "trigger"), ("Impact", "impact"),
+                           ("Recommended remediation", "remediation"), ("Verification performed", "verification"),
+                           ("Root cause", "root_cause"), ("Fix notes", "fix_notes")):
+            if f.get(key):
+                w(f"<dt>{label}</dt><dd>{e(f[key])}</dd>")
+        if f.get("references"):
+            w("<dt>References</dt><dd>" + ", ".join(e(r) for r in f["references"]) + "</dd>")
+        w("</dl></section>")
+    w("<h2>Unverified concerns</h2>")
+    ucs = report.get("unverified_concerns") or []
+    if not ucs:
+        w("<p>None recorded.</p>")
+    else:
+        w("<ul>")
+        for uc in ucs:
+            where = f" — <code>{e(loc_str(uc['location']))}</code>" if uc.get("location") else ""
+            prefix = f"{e(uc['id'])}: " if uc.get("id") else ""
+            w(f"<li><strong>{prefix}{e(uc['title'])}</strong> ({e(CATEGORIES[uc['category']])}){where}<br>{e(uc['description'])}"
+              f"<br><em>Would confirm:</em> {e(uc['what_would_confirm'])}</li>")
+        w("</ul>")
+    w("<h2>Coverage</h2><h3>Categories</h3><p><strong>Completed:</strong> "
+      + (", ".join(f"{e(CATEGORIES[c])} (<code>{c}</code>)" for c in cov["categories_completed"]) or "none") + "</p>")
+    if cov["categories_skipped"]:
+        w("<p><strong>Skipped:</strong></p><ul>")
+        for s in cov["categories_skipped"]:
+            w(f"<li>{e(CATEGORIES[s['category']])} (<code>{s['category']}</code>): {e(s['reason'])}</li>")
+        w("</ul>")
+    w("<h3>Tools executed</h3>")
+    if cov["tools_executed"]:
+        w("<table><tr><th>Tool</th><th>Command</th><th>Result</th></tr>")
+        for t in cov["tools_executed"]:
+            w(f"<tr><td>{e(t['name'])}</td><td><code>{e(t.get('command', ''))}</code></td><td>{e(t['result'])}</td></tr>")
+        w("</table>")
+    else:
+        w("<p>None.</p>")
+    w("<h3>Tests executed</h3>")
+    if cov["tests_executed"]:
+        w("<table><tr><th>Command</th><th>Result</th></tr>")
+        for t in cov["tests_executed"]:
+            w(f"<tr><td><code>{e(t['command'])}</code></td><td>{e(t['result'])}</td></tr>")
+        w("</table>")
+    else:
+        w("<p>No tests were executed.</p>")
+    if cov.get("checks_skipped"):
+        w("<h3>Checks skipped</h3><ul>")
+        for c in cov["checks_skipped"]:
+            w(f"<li><strong>{e(c['name'])}:</strong> {e(c['reason'])}</li>")
+        w("</ul>")
+    w(f"<h3>Files reviewed</h3><details><summary>{len(cov['files_reviewed'])} files</summary><ul>")
+    for f in cov["files_reviewed"]:
+        w(f"<li><code>{e(f)}</code></li>")
+    w("</ul></details><h3>Files excluded</h3>")
+    if cov.get("files_excluded"):
+        w("<ul>" + "".join(f"<li><code>{e(x['path'])}</code> — {e(x['reason'])}</li>" for x in cov["files_excluded"]) + "</ul>")
+    else:
+        w("<p>None recorded.</p>")
+    w("<h2>Limitations</h2><ul>")
+    for lim in report["limitations"] or ["None recorded."]:
+        w(f"<li>{e(lim)}</li>")
+    w("</ul>")
+    tool = report.get("tool") or {}
+    w(f"<footer>Generated by Deep Seek {e(tool.get('version', VERSION))} · audit-summary {VERSION}</footer>")
+    w("</main></body></html>")
+    return "\n".join(p) + "\n"
+
+
+# --------------------------------------------------------------------------- compare
+
+def compare(current: Dict, previous: Dict) -> Dict:
+    """Match findings by ID, then by (category, file, title). Matching is a hint only:
+    each carried-forward finding must be re-verified against current code."""
+    prev = {f["id"]: f for f in previous.get("findings", []) if isinstance(f, dict) and "id" in f}
+    prev_by_key = {(f.get("category"), (f.get("location") or {}).get("file"), f.get("title", "").strip().lower()): f
+                   for f in prev.values()}
+    matched_prev = set()
+    rows = []
+    for f in current.get("findings", []):
+        match = prev.get(f["id"])
+        how = "id"
+        if match is None:
+            match = prev_by_key.get((f["category"], f["location"]["file"], f["title"].strip().lower()))
+            how = "category+file+title"
+        if match is not None:
+            matched_prev.add(match["id"])
+            rows.append({"current_id": f["id"], "previous_id": match["id"], "matched_by": how,
+                         "previous_status": match.get("status"), "current_status": f["status"],
+                         "severity_change": None if match.get("severity") == f["severity"]
+                         else f"{match.get('severity')} → {f['severity']}"})
+        else:
+            rows.append({"current_id": f["id"], "previous_id": None, "matched_by": None,
+                         "previous_status": None, "current_status": f["status"], "severity_change": None})
+    missing = [{"previous_id": pid, "title": pf.get("title"), "previous_status": pf.get("status")}
+               for pid, pf in prev.items() if pid not in matched_prev]
+    return {
+        "matched": [r for r in rows if r["previous_id"]],
+        "new_in_current": [r["current_id"] for r in rows if not r["previous_id"]],
+        "absent_from_current": missing,
+        "note": "Absent findings are NOT automatically fixed. Confirm each against the current code before marking it Fixed.",
+    }
+
+
+# --------------------------------------------------------------------------- cli
+
+def load_json(path: str):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except OSError as exc:
+        raise SystemExit(f"audit-summary: error: cannot read {path}: {exc.strerror}") from None
+    except ValueError as exc:
+        raise SystemExit(f"audit-summary: error: {path} is not valid JSON: {exc}") from None
+
+
+def print_stats(report: Dict, warnings: List[str]) -> None:
+    st = statistics(report)
+    a = report["audit"]
+    print(f"Deep Seek audit-summary v{VERSION}")
+    print(f"Report: {a.get('title') or 'Deep Seek Audit Report'} — {a['target']} ({a['mode']}, {a['depth']})")
+    print("Validation: OK\n")
+    print(f"Findings: {st['total_findings']} total, {st['open_findings']} open, {st['unverified_concerns']} unverified concerns")
+    print("By severity:   " + ", ".join(f"{k} {v}" for k, v in st["by_severity"].items()))
+    print("By confidence: " + ", ".join(f"{k} {v}" for k, v in st["by_confidence"].items()))
+    print("By status:     " + ", ".join(f"{k} {v}" for k, v in st["by_status"].items() if v) or "By status: none")
+    print("By category:   " + (", ".join(f"{k} {v}" for k, v in st["by_category"].items()) or "none"))
+    print(f"Coverage: {st['categories_completed']}/{st['categories_in_scope']} categories "
+          f"({st['category_coverage_percent']}%), {st['files_reviewed']} files reviewed, "
+          f"{st['tools_executed']} tools, {st['tests_executed']} test runs")
+    for wmsg in warnings:
+        print(f"Warning: {wmsg}")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="audit-summary",
+        description="Validate a Deep Seek JSON report, print statistics, and render Markdown/HTML/JSON.",
+    )
+    parser.add_argument("report", nargs="?", help="Path to the JSON report.")
+    parser.add_argument("--format", choices=["stats", "md", "html", "json"], default="stats",
+                        help="Output format (default: stats).")
+    parser.add_argument("-o", "--output", help="Write output to this file instead of stdout.")
+    parser.add_argument("--compare", metavar="PREVIOUS", help="Compare findings with a previous JSON report.")
+    parser.add_argument("--template", action="store_true", help="Print an empty report skeleton and exit.")
+    parser.add_argument("--strict", action="store_true", help="Treat warnings as validation errors.")
+    parser.add_argument("--version", action="version", version=f"audit-summary {VERSION}")
+    args = parser.parse_args(argv)
+
+    if args.template:
+        print(json.dumps(TEMPLATE, indent=2))
+        return 0
+    if not args.report:
+        parser.print_usage(sys.stderr)
+        print("audit-summary: error: a report path is required (or use --template)", file=sys.stderr)
+        return 2
+
+    try:
+        report = load_json(args.report)
+    except SystemExit as exc:
+        print(exc, file=sys.stderr)
+        return 2
+
+    errors, warnings = validate(report)
+    if args.strict:
+        errors += [f"(strict) {w}" for w in warnings]
+    if errors:
+        print(f"audit-summary: {args.report} failed validation with {len(errors)} error(s):", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    if args.compare:
+        try:
+            previous = load_json(args.compare)
+        except SystemExit as exc:
+            print(exc, file=sys.stderr)
+            return 2
+        output = json.dumps(compare(report, previous), indent=2) + "\n"
+    elif args.format == "md":
+        output = render_markdown(report)
+    elif args.format == "html":
+        output = render_html(report)
+    elif args.format == "json":
+        normalized = dict(report)
+        normalized["findings"] = sort_findings(report["findings"])
+        normalized["statistics"] = statistics(report)
+        output = json.dumps(normalized, indent=2, ensure_ascii=False) + "\n"
+    else:
+        print_stats(report, warnings)
+        return 0
+
+    if args.output:
+        try:
+            with open(args.output, "w", encoding="utf-8") as fh:
+                fh.write(output)
+        except OSError as exc:
+            print(f"audit-summary: error: cannot write {args.output}: {exc.strerror}", file=sys.stderr)
+            return 2
+        print(f"Wrote {args.format if not args.compare else 'comparison'} output to {args.output}", file=sys.stderr)
+    else:
+        sys.stdout.write(output)
+    for wmsg in warnings:
+        print(f"Warning: {wmsg}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

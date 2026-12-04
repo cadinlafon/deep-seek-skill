@@ -1,0 +1,170 @@
+{
+  "schema_version": "1.0",
+  "tool": { "name": "deep-seek", "version": "1.0.0" },
+  "audit": {
+    "title": "Deep Seek Audit Report — notes-app (fictional example)",
+    "target": "notes-app/ (entire repository)",
+    "mode": "Full Audit",
+    "depth": "Deep",
+    "scope_notes": "Fictional Next.js 14 + Supabase note-taking app, created to illustrate the report format. All code, paths, and findings are invented for this example. Excluded: node_modules/, .next/, public/vendor/.",
+    "categories": ["SEC", "BUG", "ARC", "DATA", "API", "PERF", "DEP", "CFG", "A11Y", "CON", "TEST", "OPS"],
+    "commit": "0000000 (example)",
+    "date": "2026-12-04",
+    "auditor": "Coding agent using the Deep Seek skill"
+  },
+  "summary": {
+    "executive_summary": "The application's core authorization model relies on Supabase Row Level Security, but two of the five tables reachable with the public anon key either lack RLS or have a policy that does not restrict updates. Combined with a server route that trusts a client-supplied owner ID, any caller holding the public anon key can read share records and gain write access to other users' notes. These issues are confirmed by tracing the client queries to the policies in the migrations.\n\nSeparately, the Stripe webhook handler is not idempotent, so a redelivered event can grant a subscription twice, and the share-link endpoint has no rate limit. Dependency and configuration hygiene is otherwise good: lockfiles are committed, no live secrets were found in the working tree, and the service-role key is only referenced server-side.\n\nThe highest-leverage fix is to enable RLS on note_shares and add WITH CHECK clauses to the notes update policy (DS-DATA-001, DS-SEC-001), then remove the client-supplied ownerId from the share route (DS-SEC-002).",
+    "root_causes": [
+      {
+        "title": "Authorization split between RLS and route handlers without a single owner",
+        "description": "Some tables rely on RLS, some on route-level checks, and one on neither. There is no documented rule for which layer is authoritative.",
+        "finding_ids": ["DS-DATA-001", "DS-SEC-001", "DS-SEC-002"]
+      }
+    ]
+  },
+  "findings": [
+    {
+      "id": "DS-DATA-001",
+      "title": "note_shares table has Row Level Security disabled",
+      "severity": "Critical",
+      "confidence": "High",
+      "category": "DATA",
+      "status": "Confirmed",
+      "location": { "file": "supabase/migrations/20260310_shares.sql", "start_line": 1, "end_line": 9 },
+      "additional_locations": [ { "file": "src/lib/shares.ts", "start_line": 14, "end_line": 18 } ],
+      "evidence": {
+        "language": "sql",
+        "code": "create table public.note_shares (\n  id uuid primary key default gen_random_uuid(),\n  note_id uuid references public.notes(id) on delete cascade,\n  shared_with uuid references auth.users(id),\n  permission text not null default 'read'\n);\n-- no `alter table ... enable row level security` in this or any later migration"
+      },
+      "explanation": "note_shares is in the exposed public schema and RLS is never enabled for it (searched all 14 migrations for 'note_shares'). The browser client queries it directly with the anon key in src/lib/shares.ts.",
+      "trigger": "Any visitor with the public anon key (shipped in the client bundle) calls the REST endpoint /rest/v1/note_shares, or uses supabase-js from the browser console.",
+      "impact": "Anyone can list every share record and insert rows granting themselves 'write' permission on any note, which the notes RLS policy then honors.",
+      "remediation": "Enable RLS on note_shares and add policies: SELECT where shared_with = auth.uid() or the caller owns the note; INSERT/DELETE only by the note owner. Add a pgTAP test covering cross-user access.",
+      "verification": "Read all migrations; confirmed no ENABLE ROW LEVEL SECURITY for note_shares. Traced the client query in src/lib/shares.ts:14-18 to the anon client. Confirmed the notes SELECT policy (20260301_notes.sql:22) grants access via note_shares. Did not execute requests against any deployed project.",
+      "root_cause": "Authorization split between RLS and route handlers without a single owner"
+    },
+    {
+      "id": "DS-SEC-001",
+      "title": "notes UPDATE policy lacks WITH CHECK, allowing ownership transfer",
+      "severity": "High",
+      "confidence": "High",
+      "category": "SEC",
+      "status": "Confirmed",
+      "location": { "file": "supabase/migrations/20260301_notes.sql", "start_line": 30, "end_line": 32 },
+      "evidence": {
+        "language": "sql",
+        "code": "create policy \"owners can update\" on public.notes\n  for update using (owner_id = auth.uid());"
+      },
+      "explanation": "Without a WITH CHECK clause, Postgres applies the USING expression to the old row only. A user can update one of their own notes and set owner_id to another user's ID.",
+      "trigger": "Authenticated user sends PATCH /rest/v1/notes?id=eq.<own note> with body {\"owner_id\": \"<victim uuid>\"}.",
+      "impact": "Users can plant notes into other users' accounts (content injection, phishing inside the app) and evade per-user quotas.",
+      "remediation": "Add `with check (owner_id = auth.uid())` to the policy, or revoke UPDATE on the owner_id column from the authenticated role.",
+      "verification": "Read the policy and Postgres RLS semantics for UPDATE. Not reproduced against a database; a local Supabase stack was not running and the user did not request one."
+    },
+    {
+      "id": "DS-SEC-002",
+      "title": "Share route trusts client-supplied ownerId",
+      "severity": "High",
+      "confidence": "High",
+      "category": "SEC",
+      "status": "Confirmed",
+      "location": { "file": "src/app/api/share/route.ts", "start_line": 11, "end_line": 24 },
+      "evidence": {
+        "language": "ts",
+        "code": "export async function POST(req: Request) {\n  const { noteId, ownerId, email } = await req.json();\n  const admin = createAdminClient(); // service role, bypasses RLS\n  const { data: note } = await admin\n    .from('notes').select('id').eq('id', noteId).eq('owner_id', ownerId).single();\n  if (!note) return Response.json({ error: 'not found' }, { status: 404 });\n  await admin.from('note_shares').insert({ note_id: noteId, shared_with: await lookupUser(email), permission: 'write' });\n  return Response.json({ ok: true });\n}"
+      },
+      "explanation": "The route uses the service-role client (bypassing RLS) and checks ownership against ownerId from the request body instead of the authenticated session. There is no session lookup anywhere in the handler.",
+      "trigger": "Any caller (authentication is not required) POSTs {noteId, ownerId, email} where ownerId is the real owner (discoverable from note_shares, see DS-DATA-001).",
+      "impact": "Attacker grants themselves write access to any note.",
+      "remediation": "Derive the user from the session (`const { data: { user } } = await createServerClient().auth.getUser()`), return 401 when absent, and compare note.owner_id to user.id. Remove ownerId from the request contract and the client call in src/components/ShareDialog.tsx:40.",
+      "verification": "Traced ShareDialog.tsx:40 → POST /api/share → service-role insert. Checked src/middleware.ts: its matcher is ['/dashboard/:path*'] and does not cover /api. No other auth layer found."
+    },
+    {
+      "id": "DS-API-001",
+      "title": "Stripe webhook is not idempotent",
+      "severity": "Medium",
+      "confidence": "High",
+      "category": "API",
+      "status": "Confirmed",
+      "location": { "file": "src/app/api/stripe/webhook/route.ts", "start_line": 28, "end_line": 41 },
+      "evidence": {
+        "language": "ts",
+        "code": "case 'checkout.session.completed': {\n  const s = event.data.object as Stripe.Checkout.Session;\n  await admin.from('subscriptions').insert({\n    user_id: s.client_reference_id, plan: 'pro', credits: 500,\n  });\n  break;\n}"
+      },
+      "explanation": "Signature verification is correct (lines 12-19 use the raw body). However, event.id is never recorded and subscriptions has no unique constraint on user_id or the checkout session ID, so redelivered events insert additional rows with additional credits.",
+      "trigger": "Stripe redelivers an event after a timeout or 5xx response (documented at-least-once delivery), or an operator replays it from the dashboard.",
+      "impact": "Duplicate subscriptions and doubled credits; billing state diverges from Stripe.",
+      "remediation": "Store processed event IDs (unique constraint) or upsert on a unique stripe_checkout_session_id column; return 200 for already-processed events.",
+      "verification": "Read handler and subscriptions migration (no unique constraints besides id). Did not send test events."
+    },
+    {
+      "id": "DS-OPS-001",
+      "title": "Share-link endpoint has no rate limiting",
+      "severity": "Low",
+      "confidence": "Medium",
+      "category": "OPS",
+      "status": "Confirmed",
+      "location": { "file": "src/app/api/share/route.ts", "start_line": 11, "end_line": 11 },
+      "evidence": { "language": "ts", "code": "export async function POST(req: Request) {" },
+      "explanation": "Each call sends an invitation email through Resend (lookupUser → sendInvite). No rate limiting exists in the route, middleware, or vercel.json.",
+      "trigger": "Scripted repeated POSTs.",
+      "impact": "Email quota exhaustion and potential use as a spam relay to arbitrary addresses.",
+      "remediation": "Add per-user and per-IP rate limits (e.g. Upstash Ratelimit or a Postgres-backed counter) after fixing authentication in DS-SEC-002.",
+      "verification": "Searched for ratelimit/rate-limit/throttle across the repo; none found. Confidence is Medium because platform-level protection (e.g. Vercel Firewall rules) is configured outside the repository and could not be checked."
+    }
+  ],
+  "unverified_concerns": [
+    {
+      "id": "DS-UC-001",
+      "title": "Possible stored XSS in note preview",
+      "category": "SEC",
+      "location": { "file": "src/components/NotePreview.tsx", "start_line": 22 },
+      "description": "dangerouslySetInnerHTML renders the output of renderMarkdown(). The markdown library is configured with sanitize: true, but its sanitizer behavior for this version could not be confirmed from the code alone.",
+      "what_would_confirm": "A unit test rendering known XSS payloads through renderMarkdown(), or the library's documented sanitizer guarantees for the installed version."
+    }
+  ],
+  "coverage": {
+    "files_reviewed": [
+      "src/app/api/share/route.ts",
+      "src/app/api/stripe/webhook/route.ts",
+      "src/components/NotePreview.tsx",
+      "src/components/ShareDialog.tsx",
+      "src/lib/shares.ts",
+      "src/middleware.ts",
+      "supabase/migrations/20260301_notes.sql",
+      "supabase/migrations/20260310_shares.sql",
+      "package.json",
+      "package-lock.json",
+      "vercel.json",
+      ".env.example"
+    ],
+    "files_excluded": [
+      { "path": "node_modules/", "reason": "third-party code" },
+      { "path": ".next/", "reason": "build output" },
+      { "path": "public/vendor/", "reason": "vendored minified assets" }
+    ],
+    "categories_completed": ["SEC", "BUG", "ARC", "DATA", "API", "PERF", "DEP", "CFG", "CON", "TEST", "OPS"],
+    "categories_skipped": [
+      { "category": "A11Y", "reason": "Sampled only: reviewed ShareDialog and NotePreview components; the remaining 31 components were not reviewed." }
+    ],
+    "tools_executed": [
+      { "name": "detect-stack", "command": "python3 scripts/detect-stack notes-app", "result": "Next.js, React, Supabase, Stripe, Resend, Vitest detected" },
+      { "name": "detect-secrets", "command": "python3 scripts/detect-secrets notes-app", "result": "0 likely secrets; 1 public-by-design (anon JWT in .env.example)" },
+      { "name": "dependency-audit", "command": "python3 scripts/dependency-audit notes-app --production-only", "result": "npm audit: 0 vulnerabilities in production dependencies" },
+      { "name": "tsc", "command": "npx tsc --noEmit", "result": "passed (0 errors)" },
+      { "name": "eslint", "command": "npm run lint", "result": "passed with 3 warnings (unused variables)" }
+    ],
+    "tests_executed": [
+      { "command": "npm test -- --run", "result": "41 passed, 0 failed (Vitest). No tests cover API routes or RLS policies." }
+    ],
+    "checks_skipped": [
+      { "name": "RLS policy tests", "reason": "No local Supabase stack running; starting one was not requested." },
+      { "name": "Git history secret scan", "reason": "Out of scope for this audit; working tree only." }
+    ]
+  },
+  "limitations": [
+    "Supabase dashboard settings, Vercel project settings, and Stripe dashboard configuration are not in the repository and were not reviewed.",
+    "No requests were sent to deployed environments; findings are based on code reading and local tooling.",
+    "Accessibility was sampled rather than fully reviewed."
+  ]
+}

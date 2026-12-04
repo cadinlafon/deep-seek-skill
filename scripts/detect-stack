@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""detect-stack — map a project's languages, frameworks, package managers,
+configuration files, and likely entry points.
+
+Part of Deep Seek (https://github.com/cadinlafon/deep-seek-skill).
+Read-only: this script only reads files. It never runs project code.
+
+Usage:
+  detect-stack [TARGET] [--json] [--max-depth N] [--exclude DIR ...]
+
+Exit codes:
+  0  detection completed (even if nothing was recognized)
+  2  usage error (target missing or not a directory)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+from collections import Counter
+from typing import Dict, List, Optional, Set
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "lib"))
+from deepseek_common import (  # noqa: E402
+    VERSION, add_common_exclude_arg, excluded_dirs_from_args, read_text, rel, walk_files,
+)
+
+LANGUAGE_BY_EXT = {
+    ".js": "JavaScript", ".mjs": "JavaScript", ".cjs": "JavaScript", ".jsx": "JavaScript",
+    ".ts": "TypeScript", ".mts": "TypeScript", ".cts": "TypeScript", ".tsx": "TypeScript",
+    ".py": "Python", ".rb": "Ruby", ".php": "PHP", ".java": "Java", ".kt": "Kotlin",
+    ".kts": "Kotlin", ".scala": "Scala", ".go": "Go", ".rs": "Rust", ".cs": "C#",
+    ".swift": "Swift", ".m": "Objective-C", ".dart": "Dart", ".c": "C", ".h": "C/C++ header",
+    ".cpp": "C++", ".cc": "C++", ".hpp": "C++", ".vue": "Vue SFC", ".svelte": "Svelte",
+    ".sql": "SQL", ".sh": "Shell", ".bash": "Shell", ".ps1": "PowerShell",
+    ".html": "HTML", ".css": "CSS", ".scss": "SCSS", ".graphql": "GraphQL", ".gql": "GraphQL",
+    ".tf": "Terraform", ".ex": "Elixir", ".exs": "Elixir", ".lua": "Lua",
+}
+
+# JS dependency name -> (category, label)
+JS_FRAMEWORKS = {
+    "react": ("frontend", "React"), "next": ("frontend", "Next.js"),
+    "vue": ("frontend", "Vue"), "nuxt": ("frontend", "Nuxt"),
+    "@angular/core": ("frontend", "Angular"), "svelte": ("frontend", "Svelte"),
+    "@sveltejs/kit": ("frontend", "SvelteKit"), "solid-js": ("frontend", "Solid"),
+    "astro": ("frontend", "Astro"), "@remix-run/react": ("frontend", "Remix"),
+    "react-native": ("mobile", "React Native"), "expo": ("mobile", "Expo"),
+    "vite": ("build", "Vite"), "webpack": ("build", "webpack"),
+    "express": ("backend", "Express"), "fastify": ("backend", "Fastify"),
+    "@nestjs/core": ("backend", "NestJS"), "koa": ("backend", "Koa"),
+    "hono": ("backend", "Hono"), "@hapi/hapi": ("backend", "hapi"),
+    "graphql": ("api", "GraphQL"), "@apollo/server": ("api", "Apollo Server"),
+    "apollo-server": ("api", "Apollo Server (legacy)"), "@trpc/server": ("api", "tRPC"),
+    "firebase": ("platform", "Firebase (client SDK)"),
+    "firebase-admin": ("platform", "Firebase Admin SDK"),
+    "firebase-functions": ("platform", "Cloud Functions for Firebase"),
+    "@supabase/supabase-js": ("platform", "Supabase"),
+    "@supabase/ssr": ("platform", "Supabase SSR"),
+    "prisma": ("database", "Prisma"), "@prisma/client": ("database", "Prisma"),
+    "drizzle-orm": ("database", "Drizzle ORM"), "typeorm": ("database", "TypeORM"),
+    "sequelize": ("database", "Sequelize"), "knex": ("database", "Knex"),
+    "mongoose": ("database", "Mongoose"), "mongodb": ("database", "MongoDB driver"),
+    "pg": ("database", "PostgreSQL (pg)"), "postgres": ("database", "PostgreSQL (postgres.js)"),
+    "mysql2": ("database", "MySQL (mysql2)"), "mysql": ("database", "MySQL"),
+    "redis": ("database", "Redis"), "ioredis": ("database", "Redis (ioredis)"),
+    "better-sqlite3": ("database", "SQLite"),
+    "jsonwebtoken": ("auth", "jsonwebtoken"), "jose": ("auth", "jose"),
+    "passport": ("auth", "Passport"), "next-auth": ("auth", "NextAuth/Auth.js"),
+    "@auth/core": ("auth", "Auth.js"), "@clerk/nextjs": ("auth", "Clerk"),
+    "stripe": ("integration", "Stripe"), "@sendgrid/mail": ("integration", "SendGrid"),
+    "resend": ("integration", "Resend"), "openai": ("integration", "OpenAI SDK"),
+    "@anthropic-ai/sdk": ("integration", "Anthropic SDK"), "twilio": ("integration", "Twilio"),
+    "jest": ("testing", "Jest"), "vitest": ("testing", "Vitest"), "mocha": ("testing", "Mocha"),
+    "@playwright/test": ("testing", "Playwright"), "cypress": ("testing", "Cypress"),
+    "@testing-library/react": ("testing", "Testing Library"),
+    "@firebase/rules-unit-testing": ("testing", "Firebase rules unit testing"),
+    "eslint": ("quality", "ESLint"), "typescript": ("quality", "TypeScript compiler"),
+    "@biomejs/biome": ("quality", "Biome"), "prettier": ("quality", "Prettier"),
+    "wrangler": ("platform", "Cloudflare Wrangler"),
+    "zod": ("validation", "Zod"), "joi": ("validation", "Joi"), "yup": ("validation", "Yup"),
+    "class-validator": ("validation", "class-validator"),
+}
+
+PY_FRAMEWORKS = {
+    "django": ("backend", "Django"), "djangorestframework": ("api", "Django REST Framework"),
+    "flask": ("backend", "Flask"), "fastapi": ("backend", "FastAPI"),
+    "starlette": ("backend", "Starlette"), "sqlalchemy": ("database", "SQLAlchemy"),
+    "psycopg2": ("database", "PostgreSQL (psycopg2)"), "psycopg2-binary": ("database", "PostgreSQL (psycopg2)"),
+    "psycopg": ("database", "PostgreSQL (psycopg 3)"), "asyncpg": ("database", "PostgreSQL (asyncpg)"),
+    "pymongo": ("database", "MongoDB (pymongo)"), "motor": ("database", "MongoDB (motor)"),
+    "redis": ("database", "Redis"), "celery": ("backend", "Celery"),
+    "pydantic": ("validation", "Pydantic"), "pytest": ("testing", "pytest"),
+    "firebase-admin": ("platform", "Firebase Admin SDK"), "supabase": ("platform", "Supabase"),
+    "stripe": ("integration", "Stripe"), "requests": ("integration", "requests"),
+    "httpx": ("integration", "httpx"), "mypy": ("quality", "mypy"), "ruff": ("quality", "Ruff"),
+    "pyjwt": ("auth", "PyJWT"), "python-jose": ("auth", "python-jose"),
+    "gunicorn": ("runtime", "Gunicorn"), "uvicorn": ("runtime", "Uvicorn"),
+}
+
+MARKER_FILES = {
+    # filename -> (category, label)
+    "package.json": ("manifest", "npm-compatible package manifest"),
+    "package-lock.json": ("package_manager", "npm"),
+    "npm-shrinkwrap.json": ("package_manager", "npm"),
+    "yarn.lock": ("package_manager", "Yarn"),
+    "pnpm-lock.yaml": ("package_manager", "pnpm"),
+    "bun.lockb": ("package_manager", "Bun"), "bun.lock": ("package_manager", "Bun"),
+    "requirements.txt": ("package_manager", "pip (requirements.txt)"),
+    "pyproject.toml": ("manifest", "Python project (pyproject.toml)"),
+    "poetry.lock": ("package_manager", "Poetry"), "uv.lock": ("package_manager", "uv"),
+    "Pipfile": ("package_manager", "Pipenv"), "Pipfile.lock": ("package_manager", "Pipenv"),
+    "setup.py": ("manifest", "setuptools"), "manage.py": ("entry", "Django manage.py"),
+    "go.mod": ("package_manager", "Go modules"), "Cargo.toml": ("package_manager", "Cargo"),
+    "Cargo.lock": ("package_manager", "Cargo (lockfile)"),
+    "composer.json": ("package_manager", "Composer"), "composer.lock": ("package_manager", "Composer (lockfile)"),
+    "artisan": ("framework", "Laravel"), "Gemfile": ("package_manager", "Bundler"),
+    "Gemfile.lock": ("package_manager", "Bundler (lockfile)"),
+    "pom.xml": ("package_manager", "Maven"), "build.gradle": ("package_manager", "Gradle"),
+    "build.gradle.kts": ("package_manager", "Gradle (Kotlin DSL)"),
+    "pubspec.yaml": ("package_manager", "Dart/Flutter pub"),
+    "Package.swift": ("package_manager", "Swift Package Manager"),
+    "Podfile": ("package_manager", "CocoaPods"),
+    "Dockerfile": ("deployment", "Docker"), "docker-compose.yml": ("deployment", "Docker Compose"),
+    "docker-compose.yaml": ("deployment", "Docker Compose"), "compose.yaml": ("deployment", "Docker Compose"),
+    "compose.yml": ("deployment", "Docker Compose"), ".dockerignore": ("deployment", ".dockerignore"),
+    "firebase.json": ("platform", "Firebase project config"),
+    ".firebaserc": ("platform", "Firebase project aliases"),
+    "firestore.rules": ("security_rules", "Firestore security rules"),
+    "storage.rules": ("security_rules", "Cloud Storage security rules"),
+    "database.rules.json": ("security_rules", "Realtime Database rules"),
+    "firestore.indexes.json": ("database", "Firestore indexes"),
+    "wrangler.toml": ("platform", "Cloudflare Workers/Pages"),
+    "wrangler.json": ("platform", "Cloudflare Workers/Pages"),
+    "wrangler.jsonc": ("platform", "Cloudflare Workers/Pages"),
+    "vercel.json": ("platform", "Vercel"), "netlify.toml": ("platform", "Netlify"),
+    "fly.toml": ("platform", "Fly.io"), "render.yaml": ("platform", "Render"),
+    "app.yaml": ("platform", "Google App Engine"), "cloudbuild.yaml": ("platform", "Google Cloud Build"),
+    "serverless.yml": ("platform", "Serverless Framework"), "template.yaml": ("platform", "AWS SAM (possible)"),
+    "cdk.json": ("platform", "AWS CDK"), "Pulumi.yaml": ("platform", "Pulumi"),
+    "Procfile": ("platform", "Procfile (Heroku-style)"),
+    "tsconfig.json": ("quality", "TypeScript config"), "Makefile": ("tooling", "Makefile"),
+    ".env.example": ("config", "Environment template"), ".env.sample": ("config", "Environment template"),
+    ".nvmrc": ("runtime", "Node version pin (.nvmrc)"), ".python-version": ("runtime", "Python version pin"),
+    ".tool-versions": ("runtime", "asdf/mise tool versions"),
+    "openapi.yaml": ("api", "OpenAPI spec"), "openapi.json": ("api", "OpenAPI spec"),
+    "swagger.json": ("api", "Swagger spec"), "schema.graphql": ("api", "GraphQL schema"),
+    "schema.prisma": ("database", "Prisma schema"),
+    "AGENTS.md": ("agent_instructions", "AGENTS.md"), "CLAUDE.md": ("agent_instructions", "CLAUDE.md"),
+    "GEMINI.md": ("agent_instructions", "GEMINI.md"),
+    "pytest.ini": ("testing", "pytest config"), "tox.ini": ("testing", "tox"),
+    "phpunit.xml": ("testing", "PHPUnit"), "jest.config.js": ("testing", "Jest config"),
+    "vitest.config.ts": ("testing", "Vitest config"), "playwright.config.ts": ("testing", "Playwright config"),
+    "cypress.config.ts": ("testing", "Cypress config"),
+}
+
+ENTRY_POINT_NAMES = {
+    "server.js", "server.ts", "app.js", "app.ts", "index.js", "index.ts", "main.ts", "main.js",
+    "main.py", "app.py", "wsgi.py", "asgi.py", "manage.py", "main.go", "main.rs", "lib.rs",
+    "Application.java", "index.php", "artisan", "worker.js", "worker.ts", "middleware.ts",
+    "middleware.js", "hooks.server.ts", "hooks.server.js",
+}
+
+ENTRY_DIR_HINTS = [
+    (re.compile(r"(^|/)pages/api/"), "Next.js Pages Router API route"),
+    (re.compile(r"(^|/)app/.*/route\.(t|j)sx?$"), "Next.js App Router route handler"),
+    (re.compile(r"(^|/)app/api/"), "API route directory"),
+    (re.compile(r"(^|/)server/api/"), "Nuxt server API route"),
+    (re.compile(r"(^|/)src/routes/.*\+server\.(t|j)s$"), "SvelteKit server endpoint"),
+    (re.compile(r"(^|/)src/routes/.*\+page\.server\.(t|j)s$"), "SvelteKit server load/actions"),
+    (re.compile(r"(^|/)functions/(src/)?index\.(t|j)s$"), "Cloud Functions entry"),
+    (re.compile(r"(^|/)netlify/functions/"), "Netlify function"),
+    (re.compile(r"(^|/)supabase/functions/[^/]+/index\.ts$"), "Supabase Edge Function"),
+    (re.compile(r"(^|/)cmd/[^/]+/main\.go$"), "Go command entry"),
+    (re.compile(r"(^|/)routes/(web|api)\.php$"), "Laravel routes"),
+    (re.compile(r"(^|/)urls\.py$"), "Django URLconf"),
+    (re.compile(r"(^|/)\.github/workflows/[^/]+\.ya?ml$"), "GitHub Actions workflow"),
+]
+
+MONOREPO_DIRS = {"apps", "packages", "services", "libs", "modules"}
+
+
+def parse_package_json(text: str) -> Dict:
+    try:
+        data = json.loads(text)
+    except (ValueError, TypeError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+REQ_LINE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._\-\[\],]*)")
+
+
+def python_deps(text: str, filename: str) -> Set[str]:
+    deps: Set[str] = set()
+    if filename.startswith("requirements") or filename == "Pipfile":
+        for line in text.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if not line or line.startswith("-") or line.startswith("["):
+                continue
+            m = REQ_LINE.match(line)
+            if m:
+                deps.add(re.split(r"[\[<>=!~;,\s]", m.group(1))[0].lower())
+    elif filename == "pyproject.toml":
+        # Lightweight scan: quoted requirement strings and Poetry-style keys.
+        for m in re.finditer(r'["\']([A-Za-z0-9][A-Za-z0-9._\-]*)\s*(\[[^\]]*\])?\s*([<>=!~^].*?)?["\']', text):
+            deps.add(m.group(1).lower())
+        for m in re.finditer(r"^\s*([A-Za-z0-9][A-Za-z0-9._\-]*)\s*=\s*[\"'{]", text, re.MULTILINE):
+            deps.add(m.group(1).lower())
+    return deps
+
+
+def detect(target: str, excluded: Set[str], max_depth: Optional[int]) -> Dict:
+    root = os.path.abspath(target)
+    languages: Counter = Counter()
+    findings: Dict[str, Dict[str, Set[str]]] = {}
+    entry_points: List[Dict[str, str]] = []
+    config_files: List[str] = []
+    workflows: List[str] = []
+    env_files: List[str] = []
+    manifests: List[str] = []
+    file_count = 0
+
+    def add(category: str, label: str, where: str) -> None:
+        findings.setdefault(category, {}).setdefault(label, set()).add(where)
+
+    for path in walk_files(root, excluded, max_depth):
+        file_count += 1
+        relpath = rel(path, root)
+        name = os.path.basename(path)
+        ext = os.path.splitext(name)[1].lower()
+        if ext in LANGUAGE_BY_EXT:
+            languages[LANGUAGE_BY_EXT[ext]] += 1
+
+        if name in MARKER_FILES:
+            cat, label = MARKER_FILES[name]
+            add(cat, label, relpath)
+            if cat in ("manifest", "package_manager"):
+                manifests.append(relpath)
+            elif cat not in ("quality", "testing"):
+                config_files.append(relpath)
+        elif re.match(r"^next\.config\.(js|mjs|ts)$", name):
+            add("framework", "Next.js config", relpath)
+        elif re.match(r"^(vite|nuxt|svelte|astro|remix|angular)\.config\.", name) or name == "angular.json":
+            add("framework", f"{name.split('.')[0].capitalize()} config", relpath)
+        elif re.match(r"^requirements[\w.\-]*\.txt$", name):
+            add("package_manager", "pip (requirements.txt)", relpath)
+            manifests.append(relpath)
+        elif name.endswith(".tf"):
+            add("platform", "Terraform", relpath)
+        elif name == "config.toml" and "/supabase/" in f"/{relpath}":
+            add("platform", "Supabase local config", relpath)
+            config_files.append(relpath)
+
+        if relpath.startswith("supabase/migrations/") or "/supabase/migrations/" in relpath:
+            add("database", "Supabase migrations", os.path.dirname(relpath))
+        if re.search(r"(^|/)(migrations|migrate|db/migrate|alembic/versions)/", relpath):
+            add("database", "Database migrations", os.path.dirname(relpath))
+
+        if name.startswith(".env") and name not in (".env.example", ".env.sample", ".env.template"):
+            env_files.append(relpath)
+        if name in (".dev.vars",):
+            env_files.append(relpath)
+
+        if relpath.startswith(".github/workflows/") and ext in (".yml", ".yaml"):
+            workflows.append(relpath)
+        if relpath.startswith(".gitlab-ci") or name in (".gitlab-ci.yml", "Jenkinsfile", ".circleci", "azure-pipelines.yml", "bitbucket-pipelines.yml"):
+            add("ci", name, relpath)
+
+        if name in ENTRY_POINT_NAMES:
+            entry_points.append({"path": relpath, "kind": f"conventional entry file ({name})"})
+        for pattern, kind in ENTRY_DIR_HINTS:
+            if pattern.search(relpath):
+                entry_points.append({"path": relpath, "kind": kind})
+                break
+
+        if name == "package.json":
+            text = read_text(path, 2_000_000) or ""
+            pkg = parse_package_json(text)
+            deps = {}
+            for key in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
+                if isinstance(pkg.get(key), dict):
+                    deps.update(pkg[key])
+            for dep, (cat, label) in JS_FRAMEWORKS.items():
+                if dep in deps:
+                    add(cat, label, relpath)
+            if isinstance(pkg.get("workspaces"), (list, dict)):
+                add("structure", "npm/yarn workspaces (monorepo)", relpath)
+            main = pkg.get("main")
+            if isinstance(main, str):
+                main_path = os.path.normpath(os.path.join(os.path.dirname(relpath), main)).replace(os.sep, "/")
+                entry_points.append({"path": main_path, "kind": f"package.json main ({relpath})"})
+            pm = pkg.get("packageManager")
+            if isinstance(pm, str):
+                add("package_manager", f"packageManager field: {pm.split('+')[0]}", relpath)
+            engines = pkg.get("engines")
+            if isinstance(engines, dict) and "node" in engines:
+                add("runtime", f"Node engines: {engines['node']}", relpath)
+        elif name in ("pnpm-workspace.yaml", "lerna.json", "nx.json", "turbo.json"):
+            add("structure", f"Monorepo tooling ({name})", relpath)
+        elif name == "pyproject.toml" or name == "Pipfile" or re.match(r"^requirements[\w.\-]*\.txt$", name):
+            text = read_text(path, 2_000_000) or ""
+            for dep in python_deps(text, name):
+                if dep in PY_FRAMEWORKS:
+                    cat, label = PY_FRAMEWORKS[dep]
+                    add(cat, label, relpath)
+        elif name == "go.mod":
+            text = read_text(path, 2_000_000) or ""
+            for mod, label in (("github.com/gin-gonic/gin", "Gin"), ("github.com/labstack/echo", "Echo"),
+                               ("github.com/go-chi/chi", "chi"), ("github.com/gofiber/fiber", "Fiber"),
+                               ("github.com/gorilla/mux", "gorilla/mux"), ("gorm.io/gorm", "GORM"),
+                               ("github.com/jackc/pgx", "pgx (PostgreSQL)"), ("github.com/golang-jwt/jwt", "golang-jwt")):
+                if mod in text:
+                    add("backend" if label not in ("GORM", "pgx (PostgreSQL)", "golang-jwt") else
+                        ("database" if label != "golang-jwt" else "auth"), label, relpath)
+            m = re.search(r"^go\s+(\d+\.\d+)", text, re.MULTILINE)
+            if m:
+                add("runtime", f"Go {m.group(1)}", relpath)
+        elif name == "Cargo.toml":
+            text = read_text(path, 2_000_000) or ""
+            for crate, label, cat in (("axum", "Axum", "backend"), ("actix-web", "Actix Web", "backend"),
+                                      ("rocket", "Rocket", "backend"), ("warp", "warp", "backend"),
+                                      ("tokio", "Tokio", "runtime"), ("sqlx", "SQLx", "database"),
+                                      ("diesel", "Diesel", "database"), ("sea-orm", "SeaORM", "database"),
+                                      ("serde", "Serde", "validation")):
+                if re.search(rf"^\s*{re.escape(crate)}\s*=", text, re.MULTILINE):
+                    add(cat, label, relpath)
+        elif name == "composer.json":
+            text = read_text(path, 2_000_000) or ""
+            pkg = parse_package_json(text)
+            req = {}
+            for key in ("require", "require-dev"):
+                if isinstance(pkg.get(key), dict):
+                    req.update(pkg[key])
+            if "laravel/framework" in req:
+                add("backend", "Laravel", relpath)
+            if any(k.startswith("symfony/") for k in req):
+                add("backend", "Symfony components", relpath)
+            if "php" in req:
+                add("runtime", f"PHP {req['php']}", relpath)
+        elif name in ("pom.xml", "build.gradle", "build.gradle.kts"):
+            text = read_text(path, 2_000_000) or ""
+            if "spring-boot" in text:
+                add("backend", "Spring Boot", relpath)
+            if "spring-security" in text or "spring-boot-starter-security" in text:
+                add("auth", "Spring Security", relpath)
+            if "spring-boot-starter-actuator" in text:
+                add("backend", "Spring Boot Actuator", relpath)
+
+    top_dirs = {d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d))} if os.path.isdir(root) else set()
+    mono = sorted(top_dirs & MONOREPO_DIRS)
+    if mono:
+        add("structure", "Possible multi-application layout", ", ".join(mono))
+    manifest_dirs = {os.path.dirname(m) or "." for m in manifests}
+    if len(manifest_dirs) > 1:
+        add("structure", f"{len(manifest_dirs)} directories with package manifests", ", ".join(sorted(manifest_dirs))[:500])
+
+    # De-duplicate entry points by path.
+    seen: Set[str] = set()
+    unique_entries = []
+    for e in entry_points:
+        if e["path"] not in seen:
+            seen.add(e["path"])
+            unique_entries.append(e)
+
+    return {
+        "tool": "detect-stack",
+        "version": VERSION,
+        "target": root,
+        "files_scanned": file_count,
+        "languages": [{"language": lang, "files": n} for lang, n in languages.most_common()],
+        "detected": {cat: [{"name": label, "evidence": sorted(paths)[:10]}
+                           for label, paths in sorted(items.items())]
+                     for cat, items in sorted(findings.items())},
+        "entry_points": unique_entries[:200],
+        "ci_workflows": sorted(workflows),
+        "env_files_present": sorted(env_files),
+        "config_files": sorted(set(config_files)),
+        "excluded_dirs": sorted(excluded),
+        "notes": [
+            "Detection is heuristic: confirm each item by reading the code.",
+            "Absence of a detection does not prove a technology is absent.",
+        ],
+    }
+
+
+def print_human(result: Dict) -> None:
+    print(f"Deep Seek detect-stack v{result['version']}")
+    print(f"Target: {result['target']}")
+    print(f"Files scanned: {result['files_scanned']}\n")
+    print("Languages (by file count):")
+    if result["languages"]:
+        for item in result["languages"][:15]:
+            print(f"  - {item['language']}: {item['files']}")
+    else:
+        print("  (none recognized)")
+    print()
+    if not result["detected"]:
+        print("No frameworks, package managers, or platforms recognized.\n")
+    for cat, items in result["detected"].items():
+        print(f"{cat.replace('_', ' ').title()}:")
+        for item in items:
+            ev = ", ".join(item["evidence"][:3])
+            more = " …" if len(item["evidence"]) > 3 else ""
+            print(f"  - {item['name']}  [{ev}{more}]")
+        print()
+    print("Likely entry points:")
+    if result["entry_points"]:
+        for e in result["entry_points"][:40]:
+            print(f"  - {e['path']}  ({e['kind']})")
+        if len(result["entry_points"]) > 40:
+            print(f"  … {len(result['entry_points']) - 40} more (use --json)")
+    else:
+        print("  (none found by convention — locate them manually)")
+    print()
+    if result["ci_workflows"]:
+        print("CI workflows:")
+        for w in result["ci_workflows"]:
+            print(f"  - {w}")
+        print()
+    if result["env_files_present"]:
+        print("Environment files present (contents not read by this script):")
+        for f in result["env_files_present"]:
+            print(f"  - {f}")
+        print()
+    for note in result["notes"]:
+        print(f"Note: {note}")
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="detect-stack",
+        description="Detect languages, frameworks, package managers, config files, and entry points (read-only).",
+    )
+    parser.add_argument("target", nargs="?", default=".", help="Directory to analyze (default: current directory).")
+    parser.add_argument("--json", action="store_true", help="Output JSON.")
+    parser.add_argument("--max-depth", type=int, default=None, help="Maximum directory depth to traverse.")
+    add_common_exclude_arg(parser)
+    parser.add_argument("--version", action="version", version=f"detect-stack {VERSION}")
+    args = parser.parse_args(argv)
+
+    if not os.path.isdir(args.target):
+        print(f"detect-stack: error: target is not a directory: {args.target}", file=sys.stderr)
+        return 2
+    try:
+        result = detect(args.target, excluded_dirs_from_args(args.exclude), args.max_depth)
+    except KeyboardInterrupt:
+        print("detect-stack: interrupted", file=sys.stderr)
+        return 130
+    if args.json:
+        json.dump(result, sys.stdout, indent=2)
+        print()
+    else:
+        print_human(result)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
