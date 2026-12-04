@@ -14,13 +14,19 @@ Deep Seek is an [Agent Skills](https://agentskills.io/specification)–format sk
 
 GitHub CLI 2.90+ includes `gh skill` (in preview). It installs skills into the right directory for a chosen agent.
 
+When given a remote repository name, `gh skill install` only discovers skills under `skills/*/SKILL.md` or `*/SKILL.md`, so it reports "no skills found" for this repository (which keeps `SKILL.md` at the root so a plain `git clone` works). Install from a local clone instead:
+
 ```bash
-gh skill install cadinlafon/deep-seek-skill deep-seek --agent claude-code --scope user
+git clone https://github.com/cadinlafon/deep-seek-skill.git /tmp/deep-seek
+```
+
+```bash
+gh skill install --from-local /tmp/deep-seek deep-seek --agent claude-code --scope user
 ```
 
 Replace `claude-code` with your agent: `codex`, `gemini-cli`, `cursor`, `github-copilot`, and many others (`gh skill install --help` lists them). `--scope project` installs into the current repository instead of your home directory.
 
-We tested `gh skill install --from-local . deep-seek --dir <dir>` against this repository with gh 2.98.0; the skill is discovered and copied with all supporting files.
+Tested with gh 2.98.0: `--from-local` with `--agent claude-code --scope project` installed to `.claude/skills/deep-seek/`, and `--agent codex --scope project` to `.agents/skills/deep-seek/`. The remote form (`gh skill install cadinlafon/deep-seek-skill`) was also tried and does not find the skill.
 
 ## Option B — git clone (manual)
 

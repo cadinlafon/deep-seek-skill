@@ -63,11 +63,7 @@ Deep Seek turns a coding agent into a methodical auditor: it maps your project, 
 
 ## Quick start
 
-```bash
-gh skill install cadinlafon/deep-seek-skill deep-seek --agent claude-code --scope user
-```
-
-or
+For Claude Code:
 
 ```bash
 git clone https://github.com/cadinlafon/deep-seek-skill.git ~/.claude/skills/deep-seek
@@ -156,22 +152,14 @@ The category checklists apply to any language. Stack guides add specific, action
 | Gemini CLI | Native Agent Skills (`~/.gemini/skills/`, `.gemini/skills/`, or `.agents/skills/`) |
 | Cursor | Native Agent Skills (`.cursor/skills/`; also reads `.claude/skills/`) |
 | GitHub Copilot | Native Agent Skills (`.github/skills/`, `~/.copilot/skills/`) |
-| Others via `gh skill install` | Amp, Cline, Goose, OpenCode, Roo Code, Warp, and more; the installer places it in the agent's directory |
+| Others via `gh skill install --from-local` | Amp, Cline, Goose, OpenCode, Roo Code, Warp, and more; the installer places it in the agent's directory |
 | Agents without skills support | Adapter: reference `SKILL.md` from `AGENTS.md` or the agent's rules file |
 
-Skill locations come from each vendor's documentation (checked December 2026). The skill package and the `gh skill` installer were tested; live sessions in each agent were not. [docs/compatibility.md](docs/compatibility.md) lists exactly what was verified.
+Skill locations come from each vendor's documentation (checked December 2026). `git clone` installs and `gh skill install --from-local` (Claude Code and Codex targets) were tested; live sessions in each agent were not. [docs/compatibility.md](docs/compatibility.md) lists exactly what was verified.
 
 ## Installation
 
-**GitHub CLI** (2.90+; `gh skill` is in preview):
-
-```bash
-gh skill install cadinlafon/deep-seek-skill deep-seek --agent claude-code --scope user
-```
-
-Use `--agent codex`, `gemini-cli`, `cursor`, `github-copilot`, and so on for other agents.
-
-**Manual:** clone into your agent's skill directory. The folder must be named `deep-seek`.
+Clone into your agent's skill directory. The folder must be named `deep-seek`.
 
 Claude Code:
 
@@ -202,6 +190,18 @@ GitHub Copilot:
 ```bash
 git clone https://github.com/cadinlafon/deep-seek-skill.git ~/.copilot/skills/deep-seek
 ```
+
+**GitHub CLI installer** (gh 2.90+, `gh skill` is in preview) can place the skill for any agent it supports. It does not find this repository's root-level `SKILL.md` when given the remote repo name, so install from a local clone:
+
+```bash
+git clone https://github.com/cadinlafon/deep-seek-skill.git /tmp/deep-seek
+```
+
+```bash
+gh skill install --from-local /tmp/deep-seek deep-seek --agent claude-code --scope user
+```
+
+Swap `claude-code` for `codex`, `gemini-cli`, `cursor`, `github-copilot`, and others (`gh skill install --help` lists them).
 
 **Requirements:** Python 3.8+ for the scripts (standard library only). Full guide, adapters for other agents, updating, and verification: [docs/installation.md](docs/installation.md).
 
